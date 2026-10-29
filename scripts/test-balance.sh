@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Regression tests for the extra balance sources (DeepSeek / 豆包 / WorkBuddy /
-# 千问办公 / Qoder CN / Trae CN).
+# 千问办公 / Qoder CN / Trae CN / ZCode / Grok Bot).
 # Parsing only: no network, no keychain and no WorkBuddy IPC is touched.
 
 ROOT_DIR="${0:A:h:h}"

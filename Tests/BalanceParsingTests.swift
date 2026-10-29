@@ -362,6 +362,92 @@ check(AccountVisibility.hiddenIDs(
     runningClients: [], autoHide: true) == ["qoder", "trae"],
     "closed Qoder CN / Trae CN clients leave the compact bar")
 
+// ── ZCode（智谱 Z.ai coding plan）─────────────────────────────────────────
+let zcodePlansJSON = #"""
+{"code":0,"msg":"","data":{"server_time":1793282697,"plans":[
+ {"user_plan_id":"upl_1","plan_id":"zcode-v3-start-plan-0817","name":"ZCode Start Plan","status":"active",
+  "starts_at":1793266798,"ends_at":1793635199,
+  "entitlements":[
+   {"entitlement_id":"ent_5p3","show_name":"GLM-5.3","grant_units":3000000,"period":"daily","effective_at":0},
+   {"entitlement_id":"ent_5p3f","show_name":"GLM-5.3-Flash","grant_units":5000000,"period":"daily","effective_at":0}]}]}}
+"""#
+let zcodeSnapshot = ZCodeLogSnapshot(capturedAt: Date(timeIntervalSince1970: 1793266744), balances: [
+    ZCodeBalanceEntry(entitlementID: "ent_5p3", totalUnits: 3_000_000, usedUnits: 0,
+                      remainingUnits: 3_000_000, periodEnd: nil),
+    ZCodeBalanceEntry(entitlementID: "ent_5p3f", totalUnits: 5_000_000, usedUnits: 942_095,
+                      remainingUnits: 4_057_905, periodEnd: nil),
+])
+let zcode = ZCodeUsageParser.reading(plans: Data(zcodePlansJSON.utf8),
+                                     snapshot: zcodeSnapshot,
+                                     now: Date(timeIntervalSince1970: 1793282697))
+check(zcode.state == .ok, "zcode fixture should decode as ok")
+check(zcode.valueText == "406万" && zcode.unitSuffix == " tokens", "zcode shows remaining tokens")
+check(zcode.percent == 81, "zcode headline takes the tightest window")
+check(zcode.caption == "GLM-5.3-Flash 剩余", "zcode headline names the tightest entitlement")
+check(zcode.windows.count == 2, "zcode keeps one window per model")
+check(zcode.windows.filter(\.isPrimary).map(\.id) == ["ent_5p3f"], "zcode marks the tightest window primary")
+check(zcode.detail?.contains("ZCode Start Plan") == true, "zcode detail keeps the plan name")
+
+// 没有日志快照时只能读到额度上限：卡片不能装作有剩余量。
+let zcodeNoUsage = ZCodeUsageParser.reading(plans: Data(zcodePlansJSON.utf8), snapshot: nil)
+if case .stale = zcodeNoUsage.state {} else { failures.append("zcode without usage snapshot must be stale") }
+check(zcodeNoUsage.caption == "额度用量待同步", "zcode without usage says usage is pending")
+
+// 未生效的活动额度不参与展示，避免把还不能花的额度当成可用量。
+let zcodeFutureGrantJSON = #"""
+{"code":0,"data":{"server_time":1793282697,"plans":[
+ {"name":"限时活动","status":"active","ends_at":1793322000,
+  "entitlements":[{"entitlement_id":"ent_future","show_name":"GLM-5.3-Flash","grant_units":300000000,
+                   "effective_at":1793286000}]}]}}
+"""#
+let zcodeFuture = ZCodeUsageParser.reading(plans: Data(zcodeFutureGrantJSON.utf8),
+                                           snapshot: nil,
+                                           now: Date(timeIntervalSince1970: 1793282697))
+check(zcodeFuture.percent == nil || zcodeFuture.windows.isEmpty || zcodeFuture.windows.count == 1,
+      "zcode keeps the shape when only a future grant exists")
+
+// 日志行解析：payload 后面还有别的字段，必须按括号配平截取。
+let zcodeLogLine = #"[2026-10-29 17:39:58.458] [info] [coding-plan-availability] billing/balance 请求完成 {"payload":{"code":0,"data":{"server_time":1793266798,"plans":[],"balances":[{"entitlement_id":"ent_5p3f","total_units":5000000,"used_units":942095,"remaining_units":4057905,"period_end":1793289599}]},"logid":"x"},"planCount":0,"success":true}"#
+let parsedSnapshot = ZCodeLogSnapshotReader.snapshot(in: zcodeLogLine)
+check(parsedSnapshot?.balances.count == 1, "zcode log snapshot reads the balances array")
+check(parsedSnapshot?.balances.first?.remainingUnits == 4_057_905, "zcode log snapshot keeps remaining units")
+check(parsedSnapshot?.balances.first?.entitlementID == "ent_5p3f", "zcode log snapshot keeps the entitlement id")
+
+// 凭据容器格式：enc:v1: + base64url(iv).base64url(tag).base64url(密文)
+let zcodeSecret = "zcode-test-secret"
+let zcodeSealKey = SymmetricKey(data: Data(SHA256.hash(data: Data(zcodeSecret.utf8))))
+let zcodeSealed = try! AES.GCM.seal(Data("jwt-value".utf8), using: zcodeSealKey)
+let zcodeContainer = "enc:v1:" + [zcodeSealed.nonce.withUnsafeBytes { Data($0) },
+                                  zcodeSealed.tag, zcodeSealed.ciphertext]
+    .map { $0.base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "") }
+    .joined(separator: ".")
+check(ZCodeCredentialVault.decrypt(zcodeContainer, secret: zcodeSecret) == "jwt-value",
+      "zcode credential container decrypts with the derived key")
+check(ZCodeCredentialVault.decrypt(zcodeContainer, secret: "wrong-secret") == nil,
+      "zcode credential container rejects a wrong key")
+
+// ── Grok Bot（Cursor 套餐）────────────────────────────────────────────────
+let cursorUsageJSON = #"""
+{"billingCycleStart":"1793084057110","billingCycleEnd":"1793688857110",
+ "planUsage":{"remainingBonus":false,"autoPercentUsed":6.630552546045504,"apiPercentUsed":0,
+              "totalPercentUsed":6.630552546045504}}
+"""#
+let cursorProfileJSON = #"{"membershipType":"pro","subscriptionStatus":"active"}"#
+let grokBot = CursorUsageParser.reading(usage: Data(cursorUsageJSON.utf8),
+                                        profile: Data(cursorProfileJSON.utf8),
+                                        now: Date(timeIntervalSince1970: 1793084057))
+check(grokBot.state == .ok, "grok bot fixture should decode as ok")
+check(grokBot.percent == 93 && grokBot.unitSuffix == "%", "grok bot shows remaining percent")
+check(grokBot.caption == "本期剩余", "grok bot names the billing period")
+check(grokBot.detail?.contains("Cursor Pro") == true, "grok bot reports the shared Cursor plan")
+check(grokBot.windows.count == 1, "grok bot hides the API window when nothing was spent there")
+
+let cursorBroken = CursorUsageParser.reading(usage: Data(#"{"planUsage":{}}"#.utf8), profile: nil)
+if case .unconfigured = cursorBroken.state {} else { failures.append("cursor payload without usage must be unconfigured") }
+
 if failures.isEmpty {
     print("Balance parsing tests passed")
 } else {

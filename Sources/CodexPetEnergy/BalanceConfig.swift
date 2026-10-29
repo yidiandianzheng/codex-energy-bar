@@ -5,8 +5,8 @@ import Foundation
 /// Secrets live only in `~/.config/codex-energy-bar/sources.json` (0600) and are
 /// never written to the repository or uploaded anywhere. The file is optional:
 /// DeepSeek can be discovered from keys the machine already stores, WorkBuddy
-/// and 千问办公 use their own local channels, and Gemini、豆包、Qoder CN、Trae CN
-/// read their own client login state.
+/// and 千问办公 use their own local channels, and Gemini、豆包、Qoder CN、Trae CN、
+/// ZCode、Grok Bot 读自己的客户端登录状态。
 struct BalanceConfig: Equatable {
     var deepSeekAPIKey: String?
     var doubaoCookie: String?
@@ -18,11 +18,14 @@ struct BalanceConfig: Equatable {
     var qwenWorkEnabled: Bool
     var qoderEnabled: Bool
     var traeEnabled: Bool
+    var zcodeEnabled: Bool
+    var grokBotEnabled: Bool
 
     static let empty = BalanceConfig(deepSeekAPIKey: nil, doubaoCookie: nil, doubaoProductLine: nil,
                                      geminiEnabled: true, workBuddyEnabled: true, workBuddyIntlEnabled: true,
                                      duMateEnabled: true, qwenWorkEnabled: true,
-                                     qoderEnabled: true, traeEnabled: true)
+                                     qoderEnabled: true, traeEnabled: true,
+                                     zcodeEnabled: true, grokBotEnabled: true)
 
     static var directoryURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -78,6 +81,14 @@ struct BalanceConfig: Equatable {
                let enabled = trae["enabled"] as? Bool {
                 config.traeEnabled = enabled
             }
+            if let zcode = object["zcode"] as? [String: Any],
+               let enabled = zcode["enabled"] as? Bool {
+                config.zcodeEnabled = enabled
+            }
+            if let grokbot = object["grokbot"] as? [String: Any],
+               let enabled = grokbot["enabled"] as? Bool {
+                config.grokBotEnabled = enabled
+            }
         }
         if config.deepSeekAPIKey == nil {
             config.deepSeekAPIKey = discoverDeepSeekKey()
@@ -127,7 +138,9 @@ struct BalanceConfig: Equatable {
                   "dumate": { "enabled": true },
                   "qwenwork": { "enabled": true },
                   "qoder": { "enabled": true },
-                  "trae": { "enabled": true }
+                  "trae": { "enabled": true },
+                  "zcode": { "enabled": true },
+                  "grokbot": { "enabled": true }
                 }
                 """
                 try template.write(to: fileURL, atomically: true, encoding: .utf8)

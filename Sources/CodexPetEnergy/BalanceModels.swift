@@ -95,6 +95,8 @@ enum BalanceProvider: String, CaseIterable, Identifiable {
     case qwenwork
     case qoder
     case trae
+    case zcode
+    case grokbot
 
     var id: String { rawValue }
 
@@ -109,6 +111,8 @@ enum BalanceProvider: String, CaseIterable, Identifiable {
         case .qwenwork: "千问办公"
         case .qoder: "Qoder CN"
         case .trae: "Trae CN"
+        case .zcode: "ZCode"
+        case .grokbot: "Grok Bot"
         }
     }
 
@@ -123,6 +127,8 @@ enum BalanceProvider: String, CaseIterable, Identifiable {
         case .qwenwork: "wand.and.stars"
         case .qoder: "curlybraces"
         case .trae: "chevron.left.forwardslash.chevron.right"
+        case .zcode: "chevron.left.slash.chevron.right"
+        case .grokbot: "cursorarrow.rays"
         }
     }
 
@@ -137,6 +143,8 @@ enum BalanceProvider: String, CaseIterable, Identifiable {
         case .qwenwork: URL(string: "https://qwenwork.cn")
         case .qoder: URL(string: "https://qoder.com.cn/account/usage")
         case .trae: URL(string: "https://www.trae.cn/")
+        case .zcode: URL(string: "https://zcode.z.ai/")
+        case .grokbot: URL(string: "https://cursor.com/dashboard/spending")
         }
     }
 

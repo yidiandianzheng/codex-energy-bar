@@ -19,6 +19,8 @@ final class BalanceMonitor {
     private let qwenWork = QwenWorkBalanceClient()
     private let qoder = QoderBalanceClient()
     private let trae = TraeBalanceClient()
+    private let zcode = ZCodeBalanceClient()
+    private let grokBot = CursorBalanceClient()
     private var timer: DispatchSourceTimer?
     private var inFlight: [BalanceProvider: UUID] = [:]
     private let refreshInterval: TimeInterval
@@ -103,6 +105,12 @@ final class BalanceMonitor {
         case .trae:
             if config.traeEnabled { trae.fetch(completion: completion) }
             else { completion(provider.unconfigured("已在配置中关闭 Trae CN 读取")) }
+        case .zcode:
+            if config.zcodeEnabled { zcode.fetch(completion: completion) }
+            else { completion(provider.unconfigured("已在配置中关闭 ZCode 读取")) }
+        case .grokbot:
+            if config.grokBotEnabled { grokBot.fetch(completion: completion) }
+            else { completion(provider.unconfigured("已在配置中关闭 Grok Bot 读取")) }
         }
     }
 
