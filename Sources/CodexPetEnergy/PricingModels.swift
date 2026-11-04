@@ -339,6 +339,8 @@ struct PricingSnapshot: Equatable {
     let greenCount: Int
     let yellowCount: Int
     let redCount: Int
+    /// 绿灯里能力 ≥88 的数量：灯色仍只看价格，这个数字回答「便宜且够强」。
+    let strongGreenCount: Int
     let isStale: Bool
     let sourceLine: String
 

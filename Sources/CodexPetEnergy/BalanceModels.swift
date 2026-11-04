@@ -26,6 +26,10 @@ struct BalanceReading: Identifiable, Equatable {
     var currency: String? = nil
     var sourceIdentity: String? = nil
     var lastAttemptAt: Date? = nil
+    /// Account-provided cycle boundaries; missing values stay unknown.
+    var billingCycleStart: Date? = nil
+    var billingCycleEnd: Date? = nil
+    var resetStatusText: String? = nil
 
     var hasReading: Bool { valueText != nil && updatedAt != nil }
     var freshnessInterval: TimeInterval { id == Self.codexID ? 180 : 900 }

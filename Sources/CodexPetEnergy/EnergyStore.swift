@@ -28,6 +28,7 @@ final class EnergyStore: ObservableObject {
     @Published private(set) var todayUsage = TodayUsageSnapshot.empty
     private var dailyUsageLedger: DailyUsageLedger
     private let defaults: UserDefaults
+    private let grokResetTracker: GrokResetTracker
     @Published private(set) var clockNow: Date
     @Published private(set) var refreshingBalanceIDs: Set<String> = []
     private var clockTimer: AnyCancellable?
@@ -43,14 +44,28 @@ final class EnergyStore: ObservableObject {
     /// Account ids removed from the compact bar by the current policy.
     @Published private(set) var hiddenBalanceIDs: Set<String> = []
 
-    /// 夜间 AI 通宵模式：系统保持唤醒、显示器可关闭。状态由 NightWatchController 回调同步。
+    /// AI 24小时待命：保持电脑运行，熄屏模式允许显示器休眠；锁屏由系统决定。
+    @Published private(set) var nightWatchMode: NightWatchMode = .dark
+    private static let nightWatchModeKey = "energy-night-watch-mode"
     @Published private(set) var isNightWatchActive = false
     @Published private(set) var nightWatchStartedAt: Date?
+    /// Mini 条的两次点击确认态：第一次点击进入，3 秒内再点才真正切换。
+    @Published private(set) var isNightWatchConfirming = false
+    /// 确认态剩余秒数，驱动 Mini 行的倒计时；归零即自动取消。
+    @Published private(set) var nightWatchConfirmRemaining = 0
     /// 因低电量自动关闭后的提示文案，保留十分钟。
     @Published private(set) var nightWatchNoticeText: String?
     private var nightWatchNoticeUntil: Date?
     private var lastNightWatchAutoStop: Date?
+    private var nightWatchConfirmTask: Task<Void, Never>?
     private let nightWatch: NightWatchController
+
+    /// 专注倒计时：工作 45 分钟 → 休息 5 分钟，到点响铃并弹出休息提醒。
+    @Published private(set) var focusState = WorkSessionState()
+    @Published private(set) var focusSettings = WorkSessionSettings.default
+    /// Mini 条是否保留专注行。默认显示，可在「更多」关闭。
+    @Published private(set) var showsFocusRow: Bool
+    private let workSession: WorkSessionController
 
     @Published private(set) var radarSnapshot: ResetRadarSnapshot?
     @Published private(set) var isRefreshingRadar = false
@@ -59,6 +74,13 @@ final class EnergyStore: ObservableObject {
     @Published private(set) var leaderboardSnapshot: LeaderboardSnapshot?
     @Published private(set) var isRefreshingLeaderboard = false
     @Published private(set) var leaderboardError: String?
+    /// 资讯（公开 RSS 头条；失败保留缓存快照）。
+    @Published private(set) var newsSnapshot: NewsSnapshot?
+    @Published private(set) var isRefreshingNews = false
+    @Published private(set) var newsError: String?
+    /// 「情报」页上次停留的子页，切走再切回时恢复。
+    @Published private(set) var lastIntelMode: EnergyPanelMode
+    static let lastIntelModeDefaultsKey = "energy-last-intel-mode"
     /// Local price snapshot; recomputed from the built-in catalog on every clock tick.
     @Published private(set) var pricingSnapshot: PricingSnapshot
     /// Whether the compact bar keeps the cost-light row. Missing preference means on.
@@ -115,10 +137,41 @@ final class EnergyStore: ObservableObject {
         isRefreshingLeaderboard = false
         leaderboardError = leaderboardSnapshot == nil ? "榜单暂不可用，请稍后重试" : "网络波动，显示上次数据"
     }
+
+    // MARK: 资讯（News）
+
+    func loadNewsCache() {
+        if let cached = NewsCache().load() {
+            newsSnapshot = cached
+        }
+    }
+
+    func beginNewsRefresh() {
+        isRefreshingNews = true
+        newsError = nil
+    }
+
+    func applyNews(_ snapshot: NewsSnapshot) {
+        guard !snapshot.items.isEmpty else {
+            markNewsUnavailable()
+            return
+        }
+        newsSnapshot = snapshot
+        isRefreshingNews = false
+        newsError = nil
+        NewsCache().save(snapshot)
+    }
+
+    func markNewsUnavailable() {
+        isRefreshingNews = false
+        newsError = newsSnapshot == nil ? "资讯暂不可用，请稍后重试" : "网络波动，显示上次资讯"
+    }
+
     var currentPageIsRefreshing: Bool {
         switch mode {
         case .radar: isRefreshingRadar
         case .leaderboard: isRefreshingLeaderboard
+        case .news: isRefreshingNews
         case .projects: isRefreshingProjects || isRefreshingBalances
         case .balance, .compact: isRefreshingBalances || isRefreshing
         case .quota: selectedAccountID == BalanceReading.codexID ? isRefreshing : refreshingBalanceIDs.contains(selectedAccountID)
@@ -129,6 +182,7 @@ final class EnergyStore: ObservableObject {
         switch mode {
         case .radar: radarSnapshot?.checkedAt
         case .leaderboard: leaderboardSnapshot?.checkedAt
+        case .news: newsSnapshot?.checkedAt
         case .projects: lastProjectUpdate
         case .quota: allBalanceReadings.first { $0.id == selectedAccountID }?.updatedAt
         case .balance, .compact: allBalanceReadings.compactMap(\.updatedAt).min()
@@ -139,6 +193,7 @@ final class EnergyStore: ObservableObject {
         switch mode {
         case .radar: return radarSnapshot?.errors.first
         case .leaderboard: return leaderboardError
+        case .news: return newsError
         case .projects: return projectRefreshError
         case .quota: return allBalanceReadings.first { $0.id == selectedAccountID }?.stateMessage
         case .balance, .compact:
@@ -159,6 +214,8 @@ final class EnergyStore: ObservableObject {
     }
 
     func applyBalance(_ reading: BalanceReading) {
+        var reading = reading
+        reading.resetStatusText = grokResetTracker.observe(reading, now: startsTimers ? .now : clockNow)
         if let index = balances.firstIndex(where: { $0.id == reading.id }) {
             balances[index] = reading.retainingLastSuccess(balances[index])
         } else {
@@ -183,20 +240,22 @@ final class EnergyStore: ObservableObject {
         publishTodayUsage()
     }
     private func rollDailyUsageIfNeeded(now: Date) {
+        let previous = dailyUsageLedger
         dailyUsageLedger.roll(to: now)
-        DailyUsageStore.save(dailyUsageLedger, defaults: defaults)
+        if dailyUsageLedger != previous { DailyUsageStore.save(dailyUsageLedger, defaults: defaults) }
     }
     private func publishTodayUsage() {
         let visibleIDs = Set(allBalanceReadings.filter {
             $0.isFresh(at: clockNow) && $0.sourceIdentity != nil && $0.sourceIdentity == dailyUsageLedger.identities[$0.id]
         }.map(\.id))
-        todayUsage = TodayUsageSnapshot(
+        let snapshot = TodayUsageSnapshot(
             codexTokens: hasLoadedProjects ? projectSummary.allProjectTotals.totalTokens : nil,
             moneySpent: dailyUsageLedger.moneySpent.filter { visibleIDs.contains($0.key) },
             pointsSpent: dailyUsageLedger.pointsSpent.filter { visibleIDs.contains($0.key) },
             currencyPrefixes: dailyUsageLedger.currencies.mapValues { $0 == "CNY" ? "¥" : $0 + " " },
             coverageStart: dailyUsageLedger.coverageStart
         )
+        if todayUsage != snapshot { todayUsage = snapshot }
     }
     /// Time changes invalidate stale data and daily totals even when every source fails.
     func tick(now: Date) {
@@ -237,28 +296,86 @@ final class EnergyStore: ObservableObject {
         updateHiddenBalances()
     }
 
+    /// Mini 条的防误触入口：第一次只进入确认态，3 秒内再点才切换。
+    /// 菜单等主动入口仍走 `toggleNightWatch()`，不需要确认。
+    func requestNightWatchToggle() {
+        guard !isNightWatchConfirming else {
+            cancelNightWatchConfirmation()
+            nightWatch.toggle()
+            return
+        }
+        isNightWatchConfirming = true
+        nightWatchConfirmRemaining = 3
+        nightWatchConfirmTask?.cancel()
+        nightWatchConfirmTask = Task { @MainActor [weak self] in
+            for remaining in stride(from: 2, through: 1, by: -1) {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.nightWatchConfirmRemaining = remaining
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.isNightWatchConfirming = false
+            self?.nightWatchConfirmRemaining = 0
+            self?.nightWatchConfirmTask = nil
+        }
+    }
+
     func toggleNightWatch() {
+        cancelNightWatchConfirmation()
         nightWatch.toggle()
     }
 
     func stopNightWatch() {
+        cancelNightWatchConfirmation()
         nightWatch.stop()
+    }
+
+    func shutdownNightWatch(completion: (() -> Void)? = nil) {
+        cancelNightWatchConfirmation()
+        nightWatch.shutdown(completion: completion)
+    }
+
+    private func cancelNightWatchConfirmation() {
+        nightWatchConfirmTask?.cancel()
+        nightWatchConfirmTask = nil
+        isNightWatchConfirming = false
+        nightWatchConfirmRemaining = 0
     }
 
     var nightWatchElapsedText: String? {
         guard let startedAt = nightWatchStartedAt else { return nil }
         let minutes = max(0, Int(clockNow.timeIntervalSince(startedAt)) / 60)
-        guard minutes > 0 else { return "已开启" }
-        guard minutes >= 60 else { return "已开启 \(minutes) 分钟" }
+        guard minutes > 0 else { return "已待命" }
+        guard minutes >= 60 else { return "已待命 \(minutes) 分钟" }
         let hours = minutes / 60
         let remaining = minutes % 60
-        return remaining == 0 ? "已开启 \(hours) 小时" : "已开启 \(hours) 小时 \(remaining) 分"
+        return remaining == 0 ? "已待命 \(hours) 小时" : "已待命 \(hours) 小时 \(remaining) 分"
     }
+
+    func setNightWatchMode(_ mode: NightWatchMode) {
+        cancelNightWatchConfirmation()
+        nightWatch.setMode(mode)
+        if nightWatch.mode == mode { defaults.set(mode.rawValue, forKey: Self.nightWatchModeKey) }
+        syncNightWatch()
+    }
+    var nightWatchDisplayStatuses: [DisplayDimmingStatus] { nightWatch.displayStatuses }
+    var nightWatchDisplaySleepFailed: Bool { nightWatch.displaySleepFailed }
+    var nightWatchDisplaySleepTimedOut: Bool { nightWatch.displaySleepTimedOut }
+    var nightWatchDisplaySleepPending: Bool { nightWatch.isRequestingDisplaySleep }
+    var pendingBrightnessRecovery: Bool { nightWatch.pendingBrightnessRecovery }
+    var recoveryShortcutAvailable: Bool { nightWatch.recoveryShortcutAvailable }
+    func recoverDisplayBrightness() { cancelNightWatchConfirmation(); nightWatch.recoverDisplayBrightness() }
 
     var nightWatchAutoStoppedAt: Date? { nightWatch.autoStoppedAt }
     var nightWatchAutoStopPercent: Int? { nightWatch.autoStopPercent }
 
     private func syncNightWatch() {
+        if nightWatchMode != nightWatch.mode {
+            nightWatchMode = nightWatch.mode
+            // Async failure may roll back a mode after setNightWatchMode returned.
+            defaults.set(nightWatch.mode.rawValue, forKey: Self.nightWatchModeKey)
+        }
         if isNightWatchActive != nightWatch.isActive { isNightWatchActive = nightWatch.isActive }
         if nightWatchStartedAt != nightWatch.startedAt { nightWatchStartedAt = nightWatch.startedAt }
         if lastNightWatchAutoStop != nightWatch.autoStoppedAt {
@@ -273,11 +390,88 @@ final class EnergyStore: ObservableObject {
         if !isNightWatchActive, let until = nightWatchNoticeUntil, until > clockNow,
            let percent = nightWatch.autoStopPercent {
             notice = "电量 \(percent)%，已自动关闭"
+        } else if nightWatch.displaySleepFailed {
+            notice = nightWatch.displaySleepTimedOut ? "熄屏超时 · 已保留原待命方式" : "熄屏失败 · 已保留原待命方式"
+        } else if nightWatch.isRequestingDisplaySleep {
+            notice = "正在请求显示器休眠…"
+        } else if isNightWatchActive, nightWatch.mode == .visible {
+            notice = nightWatch.pendingBrightnessRecovery ? "可视待命 · 亮度待恢复" : "可视待命"
+        } else if isNightWatchActive, nightWatch.mode == .dark {
+            notice = "已请求显示器休眠"
+        } else if nightWatch.pendingBrightnessRecovery {
+            notice = "亮度待恢复 · 更多菜单可恢复"
         } else {
             notice = nil
         }
         if nightWatchNoticeText != notice { nightWatchNoticeText = notice }
     }
+
+    // MARK: 专注倒计时（Focus）
+
+    /// Mini 条整行点击：未开始 → 开始，专注中 → 暂停，暂停中 → 继续，休息中 → 跳过。
+    func toggleFocus() {
+        cancelNightWatchConfirmation()
+        workSession.toggle()
+        syncFocus()
+    }
+
+    func startFocus() {
+        cancelNightWatchConfirmation()
+        workSession.start()
+        syncFocus()
+    }
+
+    func pauseFocus() {
+        workSession.pause()
+        syncFocus()
+    }
+
+    func resumeFocus() {
+        workSession.resume()
+        syncFocus()
+    }
+
+    func skipFocusBreak() {
+        workSession.skipBreak()
+        syncFocus()
+    }
+
+    func postponeFocusBreak() {
+        workSession.postponeBreak()
+        syncFocus()
+    }
+
+    func resetFocus() {
+        workSession.reset()
+        syncFocus()
+    }
+
+    /// 改时长只影响下一轮：正在跑的一轮保持原长度，避免被截断。
+    func setFocusWorkMinutes(_ minutes: Int) {
+        workSession.updateSettings(WorkSessionSettings(workMinutes: minutes, breakMinutes: focusSettings.breakMinutes))
+        syncFocus()
+    }
+
+    func setFocusBreakMinutes(_ minutes: Int) {
+        workSession.updateSettings(WorkSessionSettings(workMinutes: focusSettings.workMinutes, breakMinutes: minutes))
+        syncFocus()
+    }
+
+    func setShowsFocusRow(_ enabled: Bool) {
+        guard showsFocusRow != enabled else { return }
+        showsFocusRow = enabled
+        defaults.set(enabled, forKey: WorkSessionPersistence.rowVisibleKey)
+    }
+
+    var focusRemainingText: String { workSession.remainingText }
+
+    private func syncFocus() {
+        if focusState != workSession.state { focusState = workSession.state }
+        if focusSettings != workSession.settings { focusSettings = workSession.settings }
+    }
+
+    /// 退出应用：停掉心跳、收起休息卡片，倒计时状态已持久化。
+    func shutdownFocus() { workSession.shutdown() }
 
     private func updateHiddenBalances() {
         let hidden = AccountVisibility.hiddenIDs(
@@ -334,7 +528,16 @@ final class EnergyStore: ObservableObject {
     }
 
     func setMode(_ mode: EnergyPanelMode) {
+        if EnergyPanelMode.intelModes.contains(mode) {
+            if lastIntelMode != mode { lastIntelMode = mode }
+            defaults.set(mode.rawValue, forKey: Self.lastIntelModeDefaultsKey)
+        }
         if self.mode != mode { self.mode = mode }
+    }
+
+    /// 一级页签切换；「情报」恢复上次停留的子页（雷达 / 榜单 / 资讯）。
+    func selectDashboardTab(_ tab: DashboardTab) {
+        setMode(tab == .intel ? lastIntelMode : tab.defaultMode)
     }
     func setCompactMode() { setMode(.compact) }
 
@@ -406,10 +609,18 @@ final class EnergyStore: ObservableObject {
     }
 
     init(defaults: UserDefaults = .standard, now: Date = .now, startsTimers: Bool = true,
-         nightWatch: NightWatchController? = nil) {
+         nightWatch: NightWatchController? = nil,
+         workSession: WorkSessionController? = nil) {
         self.defaults = defaults
+        self.grokResetTracker = GrokResetTracker(defaults: defaults)
         self.startsTimers = startsTimers
         self.nightWatch = nightWatch ?? NightWatchController()
+        // 自检 / 快照只构造状态，不发声、不弹休息卡片。
+        self.workSession = workSession ?? WorkSessionController(
+            defaults: defaults, now: now,
+            playsSound: startsTimers, showsBreakCard: startsTimers
+        )
+        self.showsFocusRow = defaults.object(forKey: WorkSessionPersistence.rowVisibleKey) as? Bool ?? true
         self.clockNow = now
         self.dailyUsageLedger = DailyUsageStore.load(defaults: defaults)
         let selected = defaults.string(forKey: Self.selectedAccountDefaultsKey) ?? BalanceReading.codexID
@@ -417,8 +628,18 @@ final class EnergyStore: ObservableObject {
         self.autoHideInactiveAccounts = defaults.object(forKey: AccountVisibility.autoHideDefaultsKey) as? Bool ?? true
         self.showsPricingRow = defaults.object(forKey: Self.pricingRowDefaultsKey) as? Bool ?? true
         self.pricingSnapshot = PricingEngine.snapshot(at: now, catalog: .builtIn)
+        let storedIntel = defaults.string(forKey: Self.lastIntelModeDefaultsKey)
+            .flatMap(EnergyPanelMode.init(rawValue:))
+        self.lastIntelMode = storedIntel.flatMap { EnergyPanelMode.intelModes.contains($0) ? $0 : nil } ?? .radar
+        if let selected = defaults.string(forKey: Self.nightWatchModeKey).flatMap(NightWatchMode.init(rawValue:)) {
+            self.nightWatch.setMode(selected)
+        }
         self.nightWatch.onChange = { [weak self] in self?.syncNightWatch() }
+        syncNightWatch()
+        self.workSession.onChange = { [weak self] in self?.syncFocus() }
+        syncFocus()
         loadLeaderboardCache()
+        loadNewsCache()
         updateHiddenBalances()
         rollDailyUsageIfNeeded(now: now)
         publishTodayUsage()
@@ -430,9 +651,10 @@ final class EnergyStore: ObservableObject {
 
     func activate(_ target: CompactActionTarget) {
         switch target {
-        case .account(let id): selectAccount(id); setMode(.quota)
-        case .page(let mode): setMode(mode)
-        case .nightWatch: toggleNightWatch()
+        case .account(let id): cancelNightWatchConfirmation(); selectAccount(id); setMode(.quota)
+        case .page(let mode): cancelNightWatchConfirmation(); setMode(mode)
+        case .nightWatch: requestNightWatchToggle()
+        case .focus: toggleFocus()
         }
     }
 

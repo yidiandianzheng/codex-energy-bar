@@ -92,8 +92,11 @@ enum PricingSelfTest {
         let peakList = PricingEngine.snapshot(at: date(2026, 10, 26, 10, 0), catalog: catalog)
         expect(peakList.quotes.first?.id == mini.id, "with no active deal the list returns to pure price order")
         expect(peakList.bestValue?.id == flash.id, "best value stays DeepSeek Flash at weekday peak")
+        expect(peakList.strongGreenCount == 0, "peak has no strong green (Flash turns yellow)")
         expect(snapshot.greenCount == 4 && snapshot.yellowCount == 0 && snapshot.redCount == 2,
                "light counts at Friday 20:50 are 4/0/2")
+        expect(snapshot.strongGreenCount == 1,
+               "only DeepSeek Flash is a strong green; Mini/Lite/qwen are weak or unscored")
         expect(snapshot.nextTransition?.date == date(2026, 10, 26, 9, 0), "snapshot headline uses the model transition")
         expect(!snapshot.isStale, "fresh catalog is not stale")
         expect(PricingEngine.snapshot(at: date(2026, 11, 25, 12, 0), catalog: catalog).isStale,
@@ -230,16 +233,15 @@ enum PricingSelfTest {
         expect(peakWithUpcoming.recommendations.last?.shortText == "23:00 Hy4免费",
                "upcoming pick shows the start time")
 
-        // Row height: pricing adds exactly one 22 pt row at every scale.
+        // Compact size is independent of the optional info rows at every scale.
         for size in CompactPanelSize.allCases {
             let base = EnergyPanelLayout.size(for: .compact, compactSize: size)
             let pricing = EnergyPanelLayout.size(for: .compact, compactSize: size, showsPricing: true)
-            let both = EnergyPanelLayout.size(for: .compact, compactSize: size, showsCountdown: true, showsPricing: true)
-            expect(abs(pricing.height - base.height - 22 * size.scale) < 0.01,
-                   "pricing row adds one row at \(size.rawValue)")
-            expect(abs(both.height - pricing.height - 22 * size.scale) < 0.01,
-                   "countdown still adds one row with pricing at \(size.rawValue)")
-            expect(pricing.width == base.width, "pricing row never changes compact width")
+            let pricingAndCountdown = EnergyPanelLayout.size(for: .compact, compactSize: size, showsCountdown: true, showsPricing: true)
+            expect(abs(pricing.height - base.height) < 0.01 && abs(pricingAndCountdown.height - base.height) < 0.01,
+                   "countdown and pricing keep the fixed status strip height at \(size.rawValue)")
+            expect(pricing.width == base.width && pricingAndCountdown.width == base.width,
+                   "pricing never changes compact width at \(size.rawValue)")
         }
     }
 }

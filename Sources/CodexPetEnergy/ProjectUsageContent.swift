@@ -20,8 +20,6 @@ struct ProjectUsageContent: View {
             // 直接被窗口底边裁掉。
             ScrollView {
                 VStack(spacing: 14) {
-                    AccountUsageGrid(codexTokens: codexTokens ?? summary.allProjectTotals.totalTokens,
-                                     readings: accountReadings, todayUsage: todayUsage)
                     HStack {
                         Text("今日项目用量").font(EnergyTypography.Detail.section)
                         Spacer()
@@ -46,6 +44,8 @@ struct ProjectUsageContent: View {
                         }.padding(6)
                         .energyCardSurface()
                     }
+                    AccountUsageGrid(codexTokens: codexTokens ?? summary.allProjectTotals.totalTokens,
+                                     readings: accountReadings, todayUsage: todayUsage)
                 }
             }
             .transition(.opacity)

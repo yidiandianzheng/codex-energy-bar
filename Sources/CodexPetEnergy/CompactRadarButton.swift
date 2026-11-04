@@ -32,7 +32,7 @@ struct CompactRadarButton: View {
                     Image(systemName: "chevron.right").font(EnergyTypography.Icon.tiny)
                 }
                 .foregroundStyle(snapshot?.forecastIsFresh(now: context.date) == true ? EnergyVisualStyle.computeAccent : .secondary)
-                .padding(.horizontal, 8).frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, EnergyPanelLayout.contentInset).frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .background(hovered ? EnergyVisualStyle.hoverFill : .clear)
             }

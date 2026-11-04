@@ -18,85 +18,201 @@ struct CompactEnergyBar: View {
     var showsPricing = false
     var showPricing: () -> Void = {}
 
+    var nightWatchMode: NightWatchMode = .dark
     var nightWatchActive = false
+    var nightWatchConfirming = false
+    var nightWatchConfirmRemaining = 0
     var nightWatchElapsed: String? = nil
     var nightWatchNotice: String? = nil
     var toggleNightWatch: () -> Void = {}
 
+    var focusState: WorkSessionState = .init()
+    var focusSettings: WorkSessionSettings = .default
+    var showsFocus = false
+    var toggleFocus: () -> Void = {}
+
     var body: some View {
-        let columns = EnergyPanelLayout.compactAccountColumns
-        let rows = stride(from: 0, to: readings.count, by: columns).map {
-            Array(readings[$0..<min($0 + columns, readings.count)])
+        let visibleReadings = EnergyPanelLayout.visibleAccounts(readings)
+        let hiddenAccounts = EnergyPanelLayout.hiddenAccountCount(for: readings.count)
+        let visibleAdvice = Self.effectiveAdvice(for: readings, fallback: advice)
+        let rows = stride(from: 0, to: visibleReadings.count, by: EnergyPanelLayout.compactAccountColumns).map {
+            Array(visibleReadings[$0..<min($0 + EnergyPanelLayout.compactAccountColumns, visibleReadings.count)])
         }
         VStack(spacing: 0) {
-            // Row 1..n: three accounts per row, tap to open that account's page.
-            HStack(spacing: 0) {
-                PanelDragMark()
-                VStack(spacing: 0) {
-                    ForEach(rows.indices, id: \.self) { rowIndex in
-                        HStack(spacing: 0) {
-                            ForEach(Array(rows[rowIndex].enumerated()), id: \.element.id) { index, reading in
-                                if index > 0 {
-                                    Rectangle().fill(EnergyVisualStyle.hairline)
-                                        .frame(width: 0.5, height: 34)
-                                        .accessibilityHidden(true)
-                                }
-                                CompactAccountCell(
-                                    reading: reading,
-                                    isRecommended: advice.recommendedID == reading.id,
-                                    target: .account(reading.id),
-                                    action: { showAccount(reading.id) }
-                                )
-                            }
-                            if rows[rowIndex].count < columns {
-                                ForEach(0..<(columns - rows[rowIndex].count), id: \.self) { _ in
-                                    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-                                }
-                            }
-                        }
-                        .frame(height: EnergyPanelLayout.compactAccountRowHeight)
+            // 顶部一根居中的短横线，只做拖拽提示；按住面板任意位置都能拖动。
+            PanelDragMark()
+                .frame(height: EnergyPanelLayout.dragGrabberHeight)
+
+            accountGrid(readings: visibleReadings, rows: rows, advice: visibleAdvice)
+                .overlay {
+                    if !visibleReadings.isEmpty {
+                        columnSeparators(columns: EnergyPanelLayout.compactAccountColumns)
                     }
                 }
-            }
-            .padding(.horizontal, 4).padding(.vertical, 3)
+                .padding(.horizontal, EnergyPanelLayout.contentInset - 4)
+                .padding(.vertical, EnergyPanelLayout.compactGridVerticalPadding / 2)
 
-            // Row 2: local recommendation + today's Token.
+            // Row 2: local recommendation + today's Token. 「其余 N 个」也在此行，
+            // 点击整行进入总览，总览仍展示全部账户。
             HStack(spacing: 0) {
-                CompactAdviceButton(advice: advice, action: showAccounts)
+                CompactAdviceButton(advice: visibleAdvice, moreAccounts: hiddenAccounts, action: showAccounts)
                 Rectangle().fill(EnergyVisualStyle.hairline)
                     .frame(width: 0.5, height: 11)
                     .accessibilityHidden(true)
                 CompactTokenButton(todayTokens: todayTokens, error: projectError, action: showProjects)
-                    .frame(width: 94)
+                    .frame(width: 100)
             }
-            .frame(height: 22)
-            .overlay(alignment: .top) {
-                Rectangle().fill(EnergyVisualStyle.hairline).frame(height: 0.5).padding(.horizontal, 8)
-            }
+            .frame(height: EnergyPanelLayout.adviceRowHeight)
+            .overlay(alignment: .top) { separator }
 
-            if showsPricing, let pricingSnapshot {
-                CompactPricingButton(snapshot: pricingSnapshot, action: showPricing)
-                    .frame(height: EnergyPanelLayout.pricingRowHeight)
-                    .overlay(alignment: .top) {
-                        Rectangle().fill(EnergyVisualStyle.hairline).frame(height: 0.5).padding(.horizontal, 8)
-                    }
-            }
+            statusStrip
 
             CompactRadarButton(snapshot: radarSnapshot, loading: radarLoading, action: showRadar)
-                .frame(height: 22)
-                .overlay(alignment: .top) { Rectangle().fill(EnergyVisualStyle.hairline).frame(height: 0.5).padding(.horizontal, 8) }
-            if showsCountdown {
-                CompactCountdownButton(snapshot: radarSnapshot, action: showRadar)
-                    .frame(height: EnergyPanelLayout.countdownRowHeight)
-                    .overlay(alignment: .top) { Rectangle().fill(EnergyVisualStyle.hairline).frame(height: 0.5).padding(.horizontal, 8) }
-            }
+                .frame(height: EnergyPanelLayout.radarRowHeight)
+                .overlay(alignment: .top) { separator }
 
-            CompactNightWatchButton(isActive: nightWatchActive, elapsedText: nightWatchElapsed,
-                notice: nightWatchNotice, action: toggleNightWatch)
+            CompactNightWatchButton(mode: nightWatchMode, isActive: nightWatchActive, isConfirming: nightWatchConfirming,
+                confirmRemaining: nightWatchConfirmRemaining,
+                elapsedText: nightWatchElapsed, notice: nightWatchNotice, action: toggleNightWatch)
                 .frame(height: EnergyPanelLayout.nightWatchRowHeight)
-                .overlay(alignment: .top) {
-                    Rectangle().fill(EnergyVisualStyle.hairline).frame(height: 0.5).padding(.horizontal, 8)
-                }
+                .overlay(alignment: .top) { separator }
         }
+    }
+
+    /// The Mini bar only renders the first six accounts. A recommendation that
+    /// points at a hidden account is recomputed from the visible set so the
+    /// strip never recommends an account the grid cannot show.
+    static func effectiveAdvice(for readings: [BalanceReading], fallback: UsageAdvice,
+                                now: Date = .now) -> UsageAdvice {
+        let visible = EnergyPanelLayout.visibleAccounts(readings)
+        let visibleIDs = Set(visible.map(\.id))
+        let fallbackIsHidden = fallback.recommendedID.map { !visibleIDs.contains($0) } ?? false
+        guard readings.count > visible.count || fallbackIsHidden else { return fallback }
+        return AIUsageAdvisor.advise(readings: visible, now: now)
+    }
+
+    /// 固定列宽：内容再长也只能截断，不会挤动相邻列。
+    private var accountColumnWidth: CGFloat {
+        (EnergyPanelLayout.compactWidth - 2 * (EnergyPanelLayout.contentInset - 4))
+            / CGFloat(EnergyPanelLayout.compactAccountColumns)
+    }
+
+    @ViewBuilder
+    private func accountGrid(readings: [BalanceReading], rows: [[BalanceReading]], advice: UsageAdvice) -> some View {
+        VStack(spacing: 0) {
+            if readings.isEmpty {
+                HStack(spacing: 0) {
+                    Text("暂无可见账户，点建议查看总览")
+                        .font(EnergyTypography.Mini.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 4)
+                .frame(height: EnergyPanelLayout.compactAccountRowHeight)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("暂无可见账户")
+            } else {
+                ForEach(rows.indices, id: \.self) { rowIndex in
+                    HStack(spacing: 0) {
+                        ForEach(Array(rows[rowIndex].enumerated()), id: \.element.id) { _, reading in
+                            CompactAccountCell(
+                                reading: reading,
+                                isRecommended: advice.recommendedID == reading.id,
+                                target: .account(reading.id),
+                                action: { showAccount(reading.id) }
+                            )
+                            .frame(width: accountColumnWidth, height: EnergyPanelLayout.compactAccountRowHeight)
+                        }
+                        if rows[rowIndex].count < EnergyPanelLayout.compactAccountColumns {
+                            ForEach(0..<(EnergyPanelLayout.compactAccountColumns - rows[rowIndex].count), id: \.self) { _ in
+                                Color.clear
+                                    .frame(width: accountColumnWidth, height: EnergyPanelLayout.compactAccountRowHeight)
+                            }
+                        }
+                    }
+                    .frame(height: EnergyPanelLayout.compactAccountRowHeight)
+                }
+            }
+        }
+    }
+
+    /// 专注、省钱灯、重置倒计时合并为一条固定 20pt 状态条。
+    /// 开关其中任意几项只改变内容，Mini 高度保持不变。
+    /// 形态由当前实际显示的项数决定：1 项保留完整文案，2 项图标 + 短文案，3 项只留图标，
+    /// 避免把整行宽的胶囊和标签塞进 1/3 宽后被硬裁切。
+    private var statusStrip: some View {
+        let presentation = EnergyPanelLayout.statusStripPresentation(for: statusItemCount)
+        return HStack(spacing: 0) {
+            if showsFocus {
+                CompactFocusButton(state: focusState, settings: focusSettings,
+                                   presentation: presentation, action: toggleFocus)
+                    .frame(maxWidth: .infinity)
+            }
+            if showsPricing, let pricingSnapshot {
+                if showsFocus { verticalSeparator }
+                CompactPricingButton(snapshot: pricingSnapshot, presentation: presentation, action: showPricing)
+                    .frame(maxWidth: .infinity)
+            }
+            if showsCountdown {
+                if showsFocus || (showsPricing && pricingSnapshot != nil) { verticalSeparator }
+                CompactCountdownButton(snapshot: radarSnapshot, presentation: presentation, action: showRadar)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(height: EnergyPanelLayout.statusStripRowHeight)
+        .overlay(alignment: .top) {
+            if hasStatusContent { separator }
+        }
+    }
+
+    private var statusItemCount: Int {
+        var count = 0
+        if showsFocus { count += 1 }
+        if showsPricing, pricingSnapshot != nil { count += 1 }
+        if showsCountdown { count += 1 }
+        return count
+    }
+
+    /// 三项全关时状态条是空的，不该留一条孤立的分隔线；高度仍保持满额。
+    private var hasStatusContent: Bool {
+        showsFocus || (showsPricing && pricingSnapshot != nil) || showsCountdown
+    }
+
+    private var verticalSeparator: some View {
+        Rectangle()
+            .fill(EnergyVisualStyle.hairline)
+            .frame(width: 0.5, height: 11)
+            .accessibilityHidden(true)
+    }
+
+    /// 行与行之间的分隔线。内缩与内容对齐，否则线会比文字多伸出去一截。
+    private var separator: some View {
+        Rectangle()
+            .fill(EnergyVisualStyle.hairline)
+            .frame(height: 0.5)
+            .padding(.horizontal, EnergyPanelLayout.contentInset)
+            .accessibilityHidden(true)
+    }
+
+    /// 列分隔线贯通整块网格。
+    /// 以前每条只有 34 pt，夹在 58 pt 的行里，三行下来就是六段碎线；
+    /// 现在一次画到底，视觉上才是一条网格线。
+    private func columnSeparators(columns: Int) -> some View {
+        GeometryReader { geometry in
+            ForEach(1..<max(columns, 2), id: \.self) { index in
+                Rectangle()
+                    .fill(EnergyVisualStyle.hairline)
+                    .frame(width: 0.5)
+                    .position(
+                        x: geometry.size.width * CGFloat(index) / CGFloat(columns),
+                        y: geometry.size.height / 2
+                    )
+            }
+        }
+        .padding(.vertical, 6)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }

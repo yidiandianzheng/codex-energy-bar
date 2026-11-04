@@ -1,12 +1,12 @@
 import SwiftUI
 
 /// Expanded cost-light page: absolute price tiers, discount wording and the
-/// next price change for every model/channel. It is opened from the Mini row
-/// and is not a fifth tab.
+/// next price change for every model/channel. Top-level tab since v1.5.
 struct PricingDetailPanel: View {
     let snapshot: PricingSnapshot
+    /// 模型榜快照（OpenRouter 全量），用于「全平台」对照；nil = 尚未加载。
+    let leaderboard: LeaderboardSnapshot?
     let now: Date
-    let back: () -> Void
 
     var body: some View {
         ScrollView {
@@ -15,6 +15,7 @@ struct PricingDetailPanel: View {
                 summary
                 freeSection
                 modelSection
+                platformSection
                 channelSection
                 calendarSection
                 footer
@@ -27,18 +28,6 @@ struct PricingDetailPanel: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                Button(action: back) {
-                    HStack(spacing: 2) {
-                        Image(systemName: "chevron.left")
-                            .font(EnergyTypography.Icon.compact)
-                        Text("总览")
-                            .font(EnergyTypography.Detail.caption)
-                    }
-                    .foregroundStyle(.secondary)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("返回总览")
                 Spacer(minLength: 0)
                 Text(checkedAtText)
                     .font(EnergyTypography.Detail.caption)
@@ -66,7 +55,7 @@ struct PricingDetailPanel: View {
     private var summary: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 13) {
-                lightCount(.green, count: snapshot.greenCount)
+                lightCount(.green, count: snapshot.greenCount, strongCount: snapshot.strongGreenCount)
                 lightCount(.yellow, count: snapshot.yellowCount)
                 lightCount(.red, count: snapshot.redCount)
                 Spacer(minLength: 4)
@@ -109,6 +98,88 @@ struct PricingDetailPanel: View {
             }
         }
     }
+
+    /// 复用模型榜的 OpenRouter 全量数据做跨平台对照；单位是美元，不用人民币红绿灯。
+    private var platformSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionHeader("全平台价格（OpenRouter 美元价）", caption: "模型榜里的全量 OpenRouter 模型（每日刷新）；只列质量分 ≥\(PricingEngine.capabilityText(PricingEngine.capabilityFloor))、近半年上线的性价比前排。美元为 OpenRouter 聚合标价，按 ¥\(PricingDetailPanel.usdToCNY)/$ 粗算，不等于国内直连人民币价；此表不使用红绿灯。")
+            if platformRows.isEmpty {
+                Text(leaderboard == nil ? "模型榜数据未加载；打开「模型榜」刷新后再看。" : "模型榜里暂无达标的跨平台模型；若是旧缓存，请打开「模型榜」刷新一次。")
+                    .font(EnergyTypography.Detail.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            } else {
+                ForEach(Array(platformRows.enumerated()), id: \.element.id) { index, row in
+                    platformRow(rank: index + 1, row: row)
+                    if row.id != platformRows.last?.id {
+                        Divider().overlay(EnergyVisualStyle.hairline)
+                    }
+                }
+            }
+        }
+    }
+
+    private var platformRows: [LeaderboardRow] {
+        guard let leaderboard else { return [] }
+        return Array(
+            leaderboard.rows(.value)
+                .filter { ($0.qualityScore ?? 0) >= PricingEngine.capabilityFloor }
+                .prefix(8)
+        )
+    }
+
+    private func platformRow(rank: Int, row: LeaderboardRow) -> some View {
+        let cny = row.blendedUSD.map { $0 * Self.usdToCNY }
+        let flashPrice = snapshot.quotes.first { $0.id == PricingEngine.flashID }?.mixedPrice
+        let cheaperThanFlash = cny.map { value in flashPrice.map { value < $0 } ?? false } ?? false
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text("\(rank)")
+                    .font(EnergyTypography.Detail.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, alignment: .trailing)
+                Text(row.name)
+                    .font(EnergyTypography.Detail.label)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                if cheaperThanFlash {
+                    Text("比 Flash 便宜")
+                        .font(EnergyTypography.Detail.chip)
+                        .foregroundStyle(EnergyVisualStyle.pricingDeal)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(EnergyVisualStyle.pricingDeal.opacity(0.13), in: Capsule())
+                        .fixedSize()
+                }
+                Spacer(minLength: 4)
+                Text(row.priceText)
+                    .font(EnergyTypography.Detail.rowValue)
+                    .fixedSize()
+            }
+            HStack(spacing: 6) {
+                Text("能力 \(qualityText(row.qualityScore))")
+                if let cny {
+                    Text("≈ \(PricingFormatting.mixedPriceText(cny))")
+                }
+                Text(row.vendor)
+            }
+            .font(EnergyTypography.Detail.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+        }
+        .padding(.vertical, 5)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(row.name)，能力 \(qualityText(row.qualityScore))，\(row.priceText)")
+        .accessibilityValue(cny.map { "约合人民币 \(PricingFormatting.mixedPriceText($0))" } ?? "")
+    }
+
+    private func qualityText(_ score: Double?) -> String {
+        guard let score else { return "待标定" }
+        return String(Int(score.rounded()))
+    }
+
+    private static let usdToCNY = 7.1
 
     private var channelSection: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -283,7 +354,7 @@ struct PricingDetailPanel: View {
                 .font(EnergyTypography.Detail.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("急事不要为了省灯延误；返工成本通常高于 Token 差价。灯色只反映价格，能力分来自公开评测；推荐位已按能力门槛过滤，不会把便宜但更弱的模型推上来。")
+            Text("急事不要为了省灯延误；返工成本通常高于 Token 差价。灯色只反映价格，绿灯括号里的「强」= 能力 ≥88 的绿灯；推荐位已按能力门槛过滤，不会把便宜但更弱的模型推上来。全平台表是 OpenRouter 美元聚合价，不等于国内直连价。")
                 .font(EnergyTypography.Detail.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -299,7 +370,12 @@ struct PricingDetailPanel: View {
     private func sectionHeader(_ title: String, caption: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(EnergyTypography.Detail.section)
-            Text(caption).font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
+            DisclosureGroup("规则与口径") {
+                Text(caption).font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(EnergyTypography.Detail.caption)
+            .foregroundStyle(.secondary)
         }
         .padding(.bottom, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -413,17 +489,24 @@ struct PricingDetailPanel: View {
         return "\(capability) · \(next)"
     }
 
-    private func lightCount(_ light: PricingLight, count: Int) -> some View {
+    private func lightCount(_ light: PricingLight, count: Int, strongCount: Int? = nil) -> some View {
         HStack(spacing: 3) {
             Image(systemName: light.symbol)
                 .font(EnergyTypography.Icon.compact)
                 .foregroundStyle(PricingLightStyle.color(for: light))
                 .accessibilityHidden(true)
-            Text("\(count) \(light.title)")
+            Text(lightText(light, count: count, strongCount: strongCount))
                 .font(EnergyTypography.Detail.caption)
                 .foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    /// 绿灯仍按价格统计，括号里另外标出其中能力达标的数量。
+    private func lightText(_ light: PricingLight, count: Int, strongCount: Int?) -> String {
+        let base = "\(count) \(light.title)"
+        guard light == .green, let strongCount else { return base }
+        return "\(base)（强 \(strongCount)）"
     }
 
     private var nextChangeText: String {
@@ -443,7 +526,7 @@ struct PricingDetailPanel: View {
     }
 
     private var accessibilitySummary: String {
-        let lights = "绿灯 \(snapshot.greenCount) 个，黄灯 \(snapshot.yellowCount) 个，红灯 \(snapshot.redCount) 个"
+        let lights = "绿灯 \(snapshot.greenCount) 个，其中强模型 \(snapshot.strongGreenCount) 个；黄灯 \(snapshot.yellowCount) 个，红灯 \(snapshot.redCount) 个"
         let next = snapshot.nextTransition.map {
             "下一个变价 \(PricingFormatting.transitionText($0, now: now, timeZone: snapshot.timeZone))"
         } ?? "近期没有模型分时变价"

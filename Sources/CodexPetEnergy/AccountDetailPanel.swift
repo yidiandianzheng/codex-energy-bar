@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 账户页：顶部在各账户之间切换，下方只看选中账户的额度细节。
 ///
-/// 十个账户用三列网格排列，标题不会被挤成省略号。
+/// 十个账户通过单行菜单切换，保留完整账户名称。
 ///
 /// - Codex：复用现有额度卡（周窗口/5 小时窗口 + 重置券）。
 /// - Gemini：当前 5 小时窗口与每周限额两个窗口。
@@ -51,38 +51,30 @@ struct AccountDetailPanel: View {
     // MARK: - 账户切换
 
     private var switcher: some View {
-        LazyVGrid(columns: [
-            GridItem(.flexible(), spacing: 4),
-            GridItem(.flexible(), spacing: 4),
-            GridItem(.flexible(), spacing: 4),
-        ], spacing: 4) {
+        Menu {
             ForEach(readings) { reading in
                 Button { select(reading.id) } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: reading.systemImage)
-                            .font(EnergyTypography.Icon.compact)
+                    if reading.id == selectedAccountID {
+                        Label(reading.title, systemImage: "checkmark")
+                    } else {
                         Text(reading.title)
-                            .font(EnergyTypography.Detail.caption)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    .foregroundStyle(reading.id == selectedAccountID ? Color.primary : Color.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 30)
-                    .padding(.horizontal, 2)
-                    .contentShape(Rectangle())
-                    .background {
-                        if reading.id == selectedAccountID {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(EnergyVisualStyle.selectedFill)
-                        }
                     }
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(reading.id == selectedAccountID ? .isSelected : [])
             }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: selected?.systemImage ?? "person.crop.circle")
+                Text(selected?.title ?? "选择账户")
+                Spacer()
+                Image(systemName: "chevron.up.chevron.down")
+            }
+            .font(EnergyTypography.Detail.label)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .background(EnergyVisualStyle.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .padding(3)
-        .background(EnergyVisualStyle.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .menuStyle(.borderlessButton)
+        .accessibilityLabel("选择账户，当前\(selected?.title ?? "未选择")")
     }
 
     // MARK: - 详情
@@ -185,6 +177,9 @@ struct AccountDetailPanel: View {
                         .font(EnergyTypography.Detail.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if reading.id == BalanceProvider.grokbot.id {
+                    grokRecovery(reading)
                 }
             }
 
@@ -300,7 +295,41 @@ struct AccountDetailPanel: View {
     }
 
     private func isWindowUsageAccount(_ reading: BalanceReading) -> Bool {
-        reading.id == "doubao" || reading.id == "gemini"
+        reading.id == "doubao" || reading.id == "gemini" || reading.id == "grokbot"
+    }
+
+    private func grokRecovery(_ reading: BalanceReading) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("恢复预测与观测").font(EnergyTypography.Detail.section)
+            if let reset = reading.billingCycleEnd {
+                Text("预计恢复 · \(Self.resetDateText(reset))（上海时间）")
+                    .font(EnergyTypography.Detail.body)
+                Text(reset > Date.now
+                     ? "依据账户返回的恢复时间；到期后自动复查，以最新额度为准。"
+                     : "重置时间已到，待刷新确认；时间到达不代表额度已恢复。")
+                    .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
+            } else {
+                Text("账户尚未返回下一次恢复时间。")
+                    .font(EnergyTypography.Detail.body).foregroundStyle(.secondary)
+            }
+            Text(reading.resetStatusText ?? "尚未观测到周期重置；需要同一账户的前后读数。")
+                .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
+            Text("每 5 分钟自动刷新，也可手动刷新。额外赠送或临时重置暂无可靠概率数据。")
+                .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
+            if let date = reading.updatedAt {
+                Text("最近成功同步 · \(Self.resetDateText(date))")
+                    .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private static func resetDateText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter.string(from: date)
     }
 
     private func usageText(_ reading: BalanceReading) -> String {
@@ -326,6 +355,7 @@ struct AccountDetailPanel: View {
         case "trae": "打开 Trae CN 客户端并保持登录后重试。"
         case "doubao": "打开豆包客户端并保持登录后重试。"
         case "gemini": "打开 Gemini 应用并保持登录后重试；首次读取可能需要在系统弹窗中允许钥匙串访问。"
+        case "grokbot": "打开 Grok Bot 并保持登录后重试；首次读取需允许“Grok Bot Safe Storage”钥匙串访问。"
         case "deepseek": "在 sources.json 配置 API Key 后重试。"
         default: "检查本机客户端状态后重试。"
         }
@@ -342,6 +372,7 @@ struct AccountDetailPanel: View {
         case "qoder": "读取 Qoder CN 本机登录态后查询官方积分用量；token 只在内存中解密使用，不落盘、不外传。"
         case "trae": "读取 Trae CN 本机登录态后查询官方积分用量；token 只在内存中解密使用，不落盘、不外传。"
         case "gemini": "读取 Gemini 应用本机登录态后查询官方用量窗口；refresh token 只在内存中解密使用，不落盘、不外传。"
+        case "grokbot": "读取 Grok Bot 当前活动账户并查询其官方额度接口；与同账户 Cursor 共用的额度以服务端为准。登录 token 只在内存中使用。"
         default: reading.id == BalanceReading.codexID
             ? "来自本机 Codex 账户额度，与本地 Token 独立计量。"
             : "只读本机账户数据。"

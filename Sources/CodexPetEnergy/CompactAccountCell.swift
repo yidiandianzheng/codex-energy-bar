@@ -21,7 +21,7 @@ struct CompactAccountCell: View {
                     if isRecommended {
                         Image(systemName: "sparkles")
                             .font(EnergyTypography.Icon.tiny)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.primary)
                             .accessibilityHidden(true)
                     }
                     Text(shortTitle)
@@ -42,7 +42,7 @@ struct CompactAccountCell: View {
                 }
                 Text(secondaryText ?? " ")
                     .font(EnergyTypography.Mini.sub)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(1)
             }
@@ -50,7 +50,7 @@ struct CompactAccountCell: View {
             .padding(.horizontal, 4)
             .contentShape(Rectangle())
             .background(
-                hovered || isRecommended ? EnergyVisualStyle.hoverFill : Color.clear,
+                hovered ? EnergyVisualStyle.hoverFill : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .background(CompactActionRegion(target: target))

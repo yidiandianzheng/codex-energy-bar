@@ -7,7 +7,15 @@ BUILD_DIR="${CODEX_PET_ENERGY_BUILD_DIR:-$HOME/Library/Caches/CodexPetEnergy}"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
 
 cd "$ROOT_DIR"
-BUILD_ARGS=(-c release -j 1 --disable-index-store --build-system native)
+CONFIGURATION="${CODEX_PET_ENERGY_BUILD_CONFIGURATION:-release}"
+case "$CONFIGURATION" in
+    release) BUILD_ARGS=(-c release -j 1 --disable-index-store --build-system native) ;;
+    debug) BUILD_ARGS=(-c debug -j 1 --disable-index-store -Xswiftc -disable-batch-mode) ;;
+    *) echo "CODEX_PET_ENERGY_BUILD_CONFIGURATION must be release or debug" >&2; exit 1 ;;
+esac
+if [[ -n "${CODEX_PET_ENERGY_MODULE_CACHE:-}" ]]; then
+    BUILD_ARGS+=(-Xswiftc -module-cache-path -Xswiftc "$CODEX_PET_ENERGY_MODULE_CACHE")
+fi
 # Nested sandbox environments (CI/agent runners) cannot apply SwiftPM's own
 # build sandbox; opt out explicitly instead of patching the script per run.
 if [[ "${CODEX_PET_ENERGY_DISABLE_SANDBOX:-0}" == "1" ]]; then

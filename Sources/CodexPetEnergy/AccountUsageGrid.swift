@@ -15,6 +15,7 @@ struct AccountUsageGrid: View {
     let codexTokens: Int?
     let readings: [BalanceReading]
     var todayUsage: TodayUsageSnapshot = .empty
+    @State private var showsUsageExplanation = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -24,7 +25,7 @@ struct AccountUsageGrid: View {
                 Text("各自口径").font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3),
-                      alignment: .leading, spacing: 10) {
+                      alignment: .leading, spacing: 4) {
                 cell(codex)
                 cell(deepseek)
                 cell(gemini)
@@ -37,12 +38,15 @@ struct AccountUsageGrid: View {
                 cell(trae)
             }
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.vertical, 8)
+            .padding(.vertical, 4)
             .energyCardSurface()
+            DisclosureGroup("统计口径", isExpanded: $showsUsageExplanation) {
             Text("今日用量按本机累计：Codex 今日 Token、DeepSeek 今日余额减少、WorkBuddy 与 WorkBuddy AI、百度搭子、千问办公、Qoder CN 与 Trae CN 今日观测值（身份或基线未确认时未知）；Gemini 与豆包只提供窗口百分比，显示本窗口已用。")
                 .font(EnergyTypography.Detail.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(EnergyTypography.Detail.caption)
         }
     }
 

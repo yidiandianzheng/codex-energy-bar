@@ -11,7 +11,8 @@ struct EnergyPanelView: View {
         let compactBase = EnergyPanelLayout.compactBaseSize(
             accounts: store.compactBalanceReadings.count,
             showsCountdown: store.showsResetCountdown,
-            showsPricing: store.showsPricingRow
+            showsPricing: store.showsPricingRow,
+            showsFocus: store.showsFocusRow
         )
         let base = store.mode == .compact ? compactBase : EnergyPanelLayout.expandedSize
         let scale = CompactPanelSize(rawValue: sizeLevel)?.scale ?? 1
@@ -29,19 +30,27 @@ struct EnergyPanelView: View {
                     pricingSnapshot: store.pricingSnapshot,
                     showsPricing: store.showsPricingRow,
                     showPricing: { store.setMode(.pricing) },
+                    nightWatchMode: store.nightWatchMode,
                     nightWatchActive: store.isNightWatchActive,
+                    nightWatchConfirming: store.isNightWatchConfirming,
+                    nightWatchConfirmRemaining: store.nightWatchConfirmRemaining,
                     nightWatchElapsed: store.nightWatchElapsedText,
                     nightWatchNotice: store.nightWatchNoticeText,
-                    toggleNightWatch: { store.toggleNightWatch() })
+                    toggleNightWatch: { store.requestNightWatchToggle() },
+                    focusState: store.focusState,
+                    focusSettings: store.focusSettings,
+                    showsFocus: store.showsFocusRow,
+                    toggleFocus: { store.toggleFocus() })
                     .frame(width: compactBase.width, height: compactBase.height)
                     .transition(.opacity)
             } else {
-                EnergyDashboardView(store: store, selectMode: { store.setMode($0) }, refresh: refresh,
+                EnergyDashboardView(store: store, refresh: refresh,
                     showMore: showMore, collapse: { store.setCompactMode() })
                     .frame(width: EnergyPanelLayout.expandedSize.width, height: EnergyPanelLayout.expandedSize.height)
                     .transition(.opacity)
             }
-        }.animation(reduceMotion ? .linear(duration: 0.08) : EnergyVisualStyle.contentAnimation, value: store.mode)
+        // Match the panel resize curve so the content and window settle together.
+        }.animation(reduceMotion ? nil : .timingCurve(0.22, 0.8, 0.2, 1, duration: 0.28), value: store.mode == .compact)
             .frame(width: base.width, height: base.height)
             .scaleEffect(scale, anchor: .topLeading)
             .frame(width: base.width * scale, height: base.height * scale, alignment: .topLeading)

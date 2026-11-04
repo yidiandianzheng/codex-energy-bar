@@ -97,9 +97,10 @@ enum ModelLeaderboardEngine {
     static let defaultCapability = 60.0
 
     static let radarWindow: TimeInterval = 30 * 86_400
-    /// 性价比榜只收近半年上线的模型。旧的低价模型（如 Llama 4 Scout、
-    /// Qwen3 2507）会长期霸榜，但已经没有推荐价值；它们仍留在能力/价格榜。
-    static let valueWindow: TimeInterval = 180 * 86_400
+    /// 能力 / 性价比 / 价格 / 热度四个榜只收近半年上线的模型。
+    /// 旧模型（如 GPT-5.1-Codex-Max、Claude Opus 4.5）会长期霸榜，
+    /// 但已经没有推荐价值；只有雷达仍按 30 天窗口展示新上线。
+    static let recentWindow: TimeInterval = 180 * 86_400
     static let inputWeight = 0.75
     static let outputWeight = 0.25
 
@@ -117,8 +118,10 @@ enum ModelLeaderboardEngine {
         let created: Double
         /// Artificial Analysis intelligence 指数（有值即来自 AA 页面数据）。
         let aaScore: Double?
-        /// 人工静态表兜底分（AA 未收录时使用）。
+        /// 人工静态表兜底分（AA 未收录时使用；已按 AA 顶格缩放）。
         let staticScore: Double?
+        /// 统一 0–100 质量分：AA 按榜内顶格归一，静态表用原始分。
+        let qualityScore: Double?
         let usageTokens: Double?
         let usageChange: Double?
     }
@@ -130,8 +133,10 @@ enum ModelLeaderboardEngine {
         // 按 AA 顶格等比缩放，保证混排时跨源可比；无 AA 数据时静态表原样兜底。
         let aaMax = supplement?.aaScores.values.max()
         let staticScale = aaMax.map { $0 / 100.0 } ?? 1.0
+        let usageIndex = Self.usageIndex(supplement?.usage ?? [:])
         var entries: [Entry] = []
         for model in models {
+            let usage = usageIndex[Self.normalizedModelID(model.id)]
             let pricing = model.pricing
             let input = Self.perMillion(pricing?.prompt)
             let output = Self.perMillion(pricing?.completion)
@@ -139,6 +144,14 @@ enum ModelLeaderboardEngine {
             let modalities = model.architecture?.output_modalities ?? []
             // 能力分：AA 指数优先（权威、覆盖新模型），未收录回退人工静态表。
             let aa = supplement?.aaScores[model.id]
+            let staticCapability = Self.capabilityOf(model.id)
+            let qualityScore: Double?
+            if let aa, let aaMax, aaMax > 0 {
+                // AA 顶格约 80，按榜内最高值归一后再与静态 0–100 门槛比较。
+                qualityScore = aa / aaMax * 100
+            } else {
+                qualityScore = staticCapability
+            }
             entries.append(Entry(
                 id: model.id,
                 name: model.name ?? model.id,
@@ -154,14 +167,18 @@ enum ModelLeaderboardEngine {
                 batch: model.id.lowercased().contains("batch"),
                 created: model.created ?? 0,
                 aaScore: aa,
-                staticScore: Self.capabilityOf(model.id).map { $0 * staticScale },
-                usageTokens: supplement?.usage[model.id]?.tokens,
-                usageChange: supplement?.usage[model.id]?.change
+                staticScore: staticCapability.map { $0 * staticScale },
+                qualityScore: qualityScore,
+                usageTokens: usage?.tokens,
+                usageChange: usage?.change
             ))
         }
 
+        // KPI 仍统计全量模型；四个榜只展示近半年的模型。
         let paid = entries.filter { !$0.free }
         let free = entries.filter(\.free)
+        let recentCutoff = now.timeIntervalSince1970 - recentWindow
+        let recent = entries.filter { $0.created >= recentCutoff }
 
         let radarCutoff = now.timeIntervalSince1970 - radarWindow
         let radar = entries
@@ -172,15 +189,15 @@ enum ModelLeaderboardEngine {
             }
 
         let scored = entries.filter { ($0.aaScore != nil || $0.staticScore != nil) && !$0.image && !$0.batch }
-        let capability = scored.sorted { lhs, rhs in
+        let recentScored = scored.filter { $0.created >= recentCutoff }
+        let capability = recentScored.sorted { lhs, rhs in
             let l = lhs.aaScore ?? lhs.staticScore ?? 0
             let r = rhs.aaScore ?? rhs.staticScore ?? 0
             if l != r { return l > r }
             return lhs.id < rhs.id
         }
 
-        let valueCutoff = now.timeIntervalSince1970 - valueWindow
-        let valued = scored.filter { !$0.free && $0.created >= valueCutoff }
+        let valued = recentScored.filter { !$0.free }
         var valueRows: [(entry: Entry, index: Double)] = []
         let maxValue = valued.map { (($0.aaScore ?? $0.staticScore ?? 0)) / $0.blended }.max() ?? 1
         let safeMax = maxValue > 0 ? maxValue : 1
@@ -193,22 +210,27 @@ enum ModelLeaderboardEngine {
             return lhs.entry.id < rhs.entry.id
         }
 
-        let price = paid.sorted { lhs, rhs in
+        let recentPaid = recent.filter { !$0.free }
+        let recentFree = recent.filter(\.free)
+        let price = recentPaid.sorted { lhs, rhs in
             if lhs.blended != rhs.blended { return lhs.blended < rhs.blended }
             return lhs.id < rhs.id
         }
-        let priceFree = free.sorted { lhs, rhs in
+        let priceFree = recentFree.sorted { lhs, rhs in
             if lhs.context != rhs.context { return lhs.context > rhs.context }
             return lhs.id < rhs.id
         }
 
-        // 热度榜：按近一周 token 用量降序（无用量数据的不进）。
-        let popular = entries
+        // 热度榜：按近一周 token 用量降序（无用量数据的不进；旧模型不进）。
+        // 同一模型的不同日期版本只保留用量最大的那行。
+        var seenPopular: Set<String> = []
+        let popular = recent
             .filter { ($0.usageTokens ?? 0) > 0 }
             .sorted { lhs, rhs in
                 if lhs.usageTokens != rhs.usageTokens { return (lhs.usageTokens ?? 0) > (rhs.usageTokens ?? 0) }
                 return lhs.id < rhs.id
             }
+            .filter { seenPopular.insert(Self.normalizedModelID($0.id)).inserted }
 
         let boards: [LeaderboardBoardData] = [
             LeaderboardBoardData(board: .radar, rows: radar.prefix(limit).map { radarRow($0, now: now) }),
@@ -229,6 +251,26 @@ enum ModelLeaderboardEngine {
             aaCount: entries.filter { $0.aaScore != nil }.count,
             boards: boards
         )
+    }
+
+    /// rankings 的 model_permaslug 带发布日后缀（如 `-20261019`），模型 API 的 id
+    /// 不带；个别 id 带 `-MMDD`。统一去掉后缀再匹配。
+    static func normalizedModelID(_ id: String) -> String {
+        id.replacingOccurrences(of: #"-\d{8}$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"-\d{4}$"#, with: "", options: .regularExpression)
+    }
+
+    /// 按规范化后的模型名建索引，同一模型多个版本取用量最大的一条。
+    private static func usageIndex(
+        _ raw: [String: (tokens: Double, change: Double?)]
+    ) -> [String: (tokens: Double, change: Double?)] {
+        var index: [String: (tokens: Double, change: Double?)] = [:]
+        for (id, value) in raw {
+            let key = normalizedModelID(id)
+            if let existing = index[key], existing.tokens >= value.tokens { continue }
+            index[key] = value
+        }
+        return index
     }
 
     // MARK: 行构造
@@ -252,6 +294,8 @@ enum ModelLeaderboardEngine {
             inputText: priceText(entry.inputPerM),
             outputText: priceText(entry.outputPerM),
             scoreText: scoreText(entry),
+            qualityScore: entry.qualityScore,
+            blendedUSD: entry.blended,
             noteText: entry.free ? "免费" : "",
             aaScore: entry.aaScore,
             usageTokens: entry.usageTokens,

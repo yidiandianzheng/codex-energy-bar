@@ -7,16 +7,33 @@ import SwiftUI
 /// one click away.
 struct CompactPricingButton: View {
     let snapshot: PricingSnapshot
+    /// 状态条形态：由 `EnergyPanelLayout.statusStripPresentation(for:)` 按实际项数决定。
+    var presentation: EnergyPanelLayout.StatusStripItemStyle = .full
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
+            content
+                .padding(.horizontal, presentation == .full ? 8 : 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .background(hovered ? EnergyVisualStyle.hoverFill : .clear)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .background(CompactActionRegion(target: .pricing))
+        .help(helpText)
+        .accessibilityLabel("查看模型优惠与省钱灯")
+        .accessibilityValue(accessibilityValue)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch presentation {
+        case .full:
             HStack(spacing: 4) {
-                Image(systemName: PricingLightStyle.symbol(for: rowLight))
-                    .font(EnergyTypography.Icon.compact)
-                    .foregroundStyle(PricingLightStyle.color(for: rowLight))
-                    .accessibilityHidden(true)
+                icon
                 Text(rowTitle)
                     .font(EnergyTypography.Mini.caption)
                     .foregroundStyle(.secondary)
@@ -42,17 +59,29 @@ struct CompactPricingButton: View {
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .background(hovered ? EnergyVisualStyle.hoverFill : .clear)
+        case .compact:
+            HStack(spacing: 4) {
+                icon
+                Text(mainText)
+                    .font(EnergyTypography.Mini.label)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+        case .icon:
+            HStack(spacing: 0) {
+                icon
+                Spacer(minLength: 0)
+            }
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .background(CompactActionRegion(target: .pricing))
-        .help(helpText)
-        .accessibilityLabel("查看模型优惠与省钱灯")
-        .accessibilityValue(accessibilityValue)
+    }
+
+    private var icon: some View {
+        Image(systemName: PricingLightStyle.symbol(for: rowLight))
+            .font(EnergyTypography.Icon.compact)
+            .foregroundStyle(PricingLightStyle.color(for: rowLight))
+            .accessibilityHidden(true)
     }
 
     private var picks: [PricingRecommendation] {

@@ -86,20 +86,23 @@ check(capIDs.contains("google/gemini-4-argon"),
       "capability: multimodal text model with image input pricing is NOT excluded (2026-10-25 fix)")
 check(!capIDs.contains("openai/gpt-5.1-codex-max:batch"), "capability: batch variant excluded")
 check(capIDs.contains("deepseek/deepseek-v4.1-flash-1017"), "capability: deepseek v4.1 flash included")
-check(capIDs.contains("google/gemini-2.0-flash"), "capability: old scored model still listed")
+check(!capIDs.contains("google/gemini-2.0-flash"), "capability: old scored model excluded (only radar keeps old entries)")
 
 // 性价比榜：免费不进；旧模型（>180 天）也不进，避免旧低价霸榜。
 let valueRows = snapshot.rows(.value)
 check(valueRows.count == 3, "value: only recent scored+paid models (3 expected), got \(valueRows.count)")
 check(!valueRows.contains { $0.modelID == "somevendor/free-model" }, "value: free model excluded")
 check(!valueRows.contains { $0.modelID == "google/gemini-2.0-flash" },
-      "value: old scored model excluded (kept in capability/price instead)")
+      "value: old scored model excluded")
 check(valueRows.first?.modelID == "deepseek/deepseek-v4.1-flash-1017", "value: deepseek flash tops (matches Python run)")
 check(abs((valueRows.first?.valueIndex ?? 0) - 100) < 0.5, "value: top index is 100")
+check(valueRows.first?.qualityScore == 90, "value: static quality keeps the 0-100 scale")
+check(abs((valueRows.first?.blendedUSD ?? 0) - 0.2625) < 1e-9, "value: numeric USD price stored")
 
-// 价格榜：保留旧模型；免费在最便宜收费之后单列（低价在前）。
+// 价格榜：旧模型也不进；免费在最便宜收费之后单列（低价在前）。
 let priceRows = snapshot.rows(.price)
-check(priceRows.first?.modelID == "google/gemini-2.0-flash", "price: cheapest paid first ($0.175 blended, old model still listed)")
+check(priceRows.first?.modelID == "deepseek/deepseek-v4.1-flash-1017", "price: cheapest recent paid first ($0.2625 blended)")
+check(!priceRows.contains { $0.modelID == "google/gemini-2.0-flash" }, "price: old model excluded")
 check(priceRows.last?.modelID == "somevendor/free-model", "price: free models listed after paid")
 
 // 6. 缓存编解码 round-trip
@@ -137,10 +140,12 @@ check(merged.aaCount == 2, "merged: aaCount counts AA-covered models")
 let mergedCap = merged.rows(.capability)
 check(mergedCap.first?.modelID == "openai/gpt-5.1-codex-max", "merged: AA 60 beats scaled-static top (90×0.6=54)")
 check(mergedCap.first?.scoreText == "60.0", "merged: AA score shows one decimal")
+check(mergedCap.first?.qualityScore == 100, "merged: AA top is normalized to 100 on the quality scale")
 // deepseek 静态 90 × 0.6 = 54，仍应入榜且显示取整
 let deepseekRow = mergedCap.first { $0.modelID == "deepseek/deepseek-v4.1-flash-1017" }
 check(deepseekRow != nil && deepseekRow?.aaScore == nil, "merged: static-only model still listed, marked as non-AA")
 check(deepseekRow?.scoreText == "54", "merged: static score scaled and rounded, got \(deepseekRow?.scoreText ?? "nil")")
+check(deepseekRow?.qualityScore == 90, "merged: static quality stays on the original 0-100 scale")
 
 // 10. 热度榜：按 token 用量降序，注释带环比
 let popularity = merged.rows(.popularity)
@@ -149,6 +154,20 @@ check(popularity.first?.modelID == "deepseek/deepseek-v4.1-flash-1017", "popular
 check(popularity.first?.noteText.contains("↑44%") == true, "popularity: change arrow, got \(popularity.first?.noteText ?? "nil")")
 check(ModelLeaderboardEngine.tokenText(12_000_000_000_000) == "12.0T", "tokenText: trillions")
 check(ModelLeaderboardEngine.tokenText(3_400_000_000) == "3B", "tokenText: billions")
+
+// 10b. rankings 的 permaslug 带日期后缀，模型 API 的 id 不带（或带 MMDD）
+check(ModelLeaderboardEngine.normalizedModelID("minimax/minimax-m3.1-flash-20261019") == "minimax/minimax-m3.1-flash",
+      "normalizedModelID: strips YYYYMMDD")
+check(ModelLeaderboardEngine.normalizedModelID("deepseek/deepseek-v4.1-flash-1017") == "deepseek/deepseek-v4.1-flash",
+      "normalizedModelID: strips MMDD")
+let datedSupplement = LeaderboardSupplement(
+    aaScores: [:],
+    usage: ["deepseek/deepseek-v4.1-flash-20261017": (tokens: 9_000_000_000, change: nil)],
+    usageDate: "2026-10-24 00:00:00"
+)
+let dated = ModelLeaderboardEngine.rank(models: models, supplement: datedSupplement, now: now)
+check(dated.rows(.popularity).map(\.modelID) == ["deepseek/deepseek-v4.1-flash-1017"],
+      "popularity: dated permaslug matches undated model id")
 
 // 11. 无 supplement 时回退纯静态表（降级路径）
 let fallback = ModelLeaderboardEngine.rank(models: models, supplement: nil, now: now)

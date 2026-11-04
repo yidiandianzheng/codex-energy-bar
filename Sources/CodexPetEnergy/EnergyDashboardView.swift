@@ -2,7 +2,6 @@ import SwiftUI
 
 struct EnergyDashboardView: View {
     @ObservedObject var store: EnergyStore
-    let selectMode: (EnergyPanelMode) -> Void
     let refresh: () -> Void
     let showMore: () -> Void
     let collapse: () -> Void
@@ -23,7 +22,7 @@ struct EnergyDashboardView: View {
 
             DashboardTabPicker(
                 selection: store.mode,
-                select: selectMode
+                select: { store.selectDashboardTab($0) }
             )
             .padding(.horizontal, EnergyVisualStyle.panelInset)
             .padding(.bottom, 18)
@@ -39,7 +38,7 @@ struct EnergyDashboardView: View {
                         isLoading: store.isRefreshingBalances,
                         select: { id in
                             store.selectAccount(id)
-                            selectMode(.quota)
+                            store.setMode(.quota)
                         }
                     )
                     .transition(pageTransition)
@@ -60,24 +59,16 @@ struct EnergyDashboardView: View {
                         balanceIsRefreshing: store.isRefreshingBalances
                     )
                     .transition(pageTransition)
-                } else if store.mode == .radar {
-                    ResetRadarDetailView(snapshot: store.radarSnapshot, loading: store.isRefreshingRadar)
-                        .transition(pageTransition)
-                } else if store.mode == .leaderboard {
-                    ModelLeaderboardDetailView(
-                        snapshot: store.leaderboardSnapshot,
-                        loading: store.isRefreshingLeaderboard,
-                        error: store.leaderboardError,
-                        refresh: refresh
-                    )
-                    .transition(pageTransition)
                 } else if store.mode == .pricing {
                     PricingDetailPanel(
                         snapshot: store.pricingSnapshot,
-                        now: store.clockNow,
-                        back: { selectMode(.balance) }
+                        leaderboard: store.leaderboardSnapshot,
+                        now: store.clockNow
                     )
                     .transition(pageTransition)
+                } else if EnergyPanelMode.intelModes.contains(store.mode) {
+                    IntelDetailView(store: store, refresh: refresh)
+                        .transition(pageTransition)
                 } else {
                     EnergyDetailPanel(
                         summary: store.projectSummary,
@@ -87,7 +78,7 @@ struct EnergyDashboardView: View {
                         accountReadings: store.allBalanceReadings,
                         todayUsage: store.todayUsage
                     )
-                        .transition(pageTransition)
+                    .transition(pageTransition)
                 }
             }
             .animation(pageAnimation, value: store.mode)
@@ -102,6 +93,7 @@ struct EnergyDashboardView: View {
         switch store.mode {
         case .radar: "公开重置信号"
         case .leaderboard: "OpenRouter"
+        case .news: "公开资讯源"
         case .projects: "本地日志"
         case .balance: "本机账户"
         case .pricing: "模型价格"

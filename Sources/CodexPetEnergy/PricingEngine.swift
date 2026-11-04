@@ -185,6 +185,9 @@ enum PricingEngine {
             greenCount: quotes.filter { $0.light == .green }.count,
             yellowCount: quotes.filter { $0.light == .yellow }.count,
             redCount: quotes.filter { $0.light == .red }.count,
+            strongGreenCount: quotes.filter {
+                $0.light == .green && ($0.model.capabilityScore ?? 0) >= capabilityFloor
+            }.count,
             isStale: catalog.isStale(at: date),
             sourceLine: catalog.sourceLine
         )

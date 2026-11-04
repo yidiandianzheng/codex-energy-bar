@@ -42,6 +42,11 @@ struct LeaderboardRow: Codable, Identifiable, Equatable {
     let outputText: String
     /// 能力分文本："57.6"（AA 指数）/"96"（静态表）/"待标定"。
     let scoreText: String
+    /// 统一 0–100 质量分：AA 指数按榜内顶格归一，静态表用原始分。
+    /// 用于跨来源设置能力门槛（原始 AA 分顶格约 80，不能直接和 88 比）。
+    var qualityScore: Double?
+    /// 混合单价（美元 / 百万 token），用于换算展示；老缓存可能为 nil。
+    var blendedUSD: Double?
     /// 附加说明：上线日期 / ★ 值得试 / 免费标记等。
     var noteText: String
     /// 性价比指数 0–100（仅性价比榜有值）。
@@ -55,7 +60,7 @@ struct LeaderboardRow: Codable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case modelID, name, vendor, contextText, priceText, inputText, outputText
-        case scoreText, noteText, valueIndex, aaScore, usageTokens, usageChange
+        case scoreText, qualityScore, blendedUSD, noteText, valueIndex, aaScore, usageTokens, usageChange
     }
 }
 
@@ -93,10 +98,10 @@ enum LeaderboardBoard: String, Codable, CaseIterable, Identifiable {
     var note: String {
         switch self {
         case .radar: "近 30 天新上线；★ = 能力分 ≥90 或免费未标定，优先试"
-        case .capability: "Artificial Analysis intelligence 指数（OpenRouter 页面内嵌，每日更新）；未收录回退静态表"
+        case .capability: "Artificial Analysis intelligence 指数（OpenRouter 页面内嵌，每日更新）；未收录回退静态表；只显示近半年上线"
         case .value: "能力分 ÷ 混合单价；只收近半年上线的已标定模型，免费与旧模型不参与"
-        case .price: "混合单价升序；0.75×输入 + 0.25×输出"
-        case .popularity: "近一周 token 用量（OpenRouter 全平台统计），看大家实际在用什么"
+        case .price: "混合单价升序；0.75×输入 + 0.25×输出；只显示近半年上线"
+        case .popularity: "近一周 token 用量（OpenRouter 全平台统计）；只显示近半年上线"
         }
     }
 }

@@ -2,27 +2,23 @@ import SwiftUI
 
 struct DashboardTabPicker: View {
     let selection: EnergyPanelMode
-    let select: (EnergyPanelMode) -> Void
+    let select: (DashboardTab) -> Void
     @Namespace private var selectionNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
-    /// The pricing page is a sub-page of 总览; keep the parent tab highlighted
-    /// so the picker never renders a selected-looking gap.
-    private var effectiveSelection: EnergyPanelMode {
-        EnergyPanelMode.dashboardModes.contains(selection) ? selection : .balance
-    }
+    private var effectiveTab: DashboardTab { DashboardTab.tab(for: selection) }
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(EnergyPanelMode.dashboardModes, id: \.self) { mode in
-                Button { select(mode) } label: {
-                    Label(mode.title, systemImage: mode.systemImage)
-                        .font(effectiveSelection == mode ? EnergyTypography.Detail.selectedTab : EnergyTypography.Detail.tab)
-                        .foregroundStyle(effectiveSelection == mode ? EnergyVisualStyle.computeAccent : .secondary)
+            ForEach(DashboardTab.allCases) { tab in
+                Button { select(tab) } label: {
+                    Label(tab.title, systemImage: tab.systemImage)
+                        .font(EnergyTypography.Detail.tab.weight(effectiveTab == tab ? .semibold : .regular))
+                        .foregroundStyle(effectiveTab == tab ? EnergyVisualStyle.computeAccent : .secondary)
                         .frame(maxWidth: .infinity, minHeight: 32).contentShape(Rectangle())
                         .background {
-                            if effectiveSelection == mode {
+                            if effectiveTab == tab {
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .fill(colorScheme == .dark ? Color.white.opacity(0.12) : Color.white.opacity(0.95))
                                     .matchedGeometryEffect(id: "selection", in: selectionNamespace)
@@ -30,7 +26,7 @@ struct DashboardTabPicker: View {
                             }
                         }
                 }.buttonStyle(.plain)
-                    .accessibilityAddTraits(effectiveSelection == mode ? .isSelected : [])
+                    .accessibilityAddTraits(effectiveTab == tab ? .isSelected : [])
             }
         }.padding(3)
             .background(EnergyVisualStyle.subtleFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))

@@ -7,11 +7,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let projectUsageMonitor = ProjectUsageMonitor()
     private let radarClient = ResetRadarClient()
     private let leaderboardClient = ModelLeaderboardClient()
+    private let newsClient = NewsClient()
     private let balanceMonitor = BalanceMonitor()
     private let clientMonitor = ClientRunningMonitor()
     private var panelController: EnergyPanelController?
     private let controlServer = LocalControlServer()
     private var hasClientSnapshot = false
+    private var isWaitingForNightWatchTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -55,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let request = self.store.refreshRequest
                 if request.radar { self.radarClient.refresh() }
                 if request.leaderboard { self.leaderboardClient.refresh() }
+                if request.news { self.newsClient.refresh() }
                 if request.projects {
                     self.store.beginProjectRefresh()
                     self.projectUsageMonitor.refresh(force: true)
@@ -74,6 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         leaderboardClient.onModels = { [weak self] models, supplement in self?.store.applyLeaderboard(models, supplement: supplement) }
         leaderboardClient.onError = { [weak self] _ in self?.store.markLeaderboardUnavailable() }
         leaderboardClient.start()
+        newsClient.onLoading = { [weak self] in self?.store.beginNewsRefresh() }
+        newsClient.onUpdate = { [weak self] in self?.store.applyNews($0) }
+        newsClient.onError = { [weak self] _ in self?.store.markNewsUnavailable() }
+        newsClient.start()
         rateLimitClient.onSnapshot = { [weak self] result in
             self?.store.apply(result)
         }
@@ -100,10 +107,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch { NSLog("本地 CLI 启动失败：%@", String(describing: error)) }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isWaitingForNightWatchTermination else { return .terminateLater }
+        isWaitingForNightWatchTermination = true
+        // Keep the event loop alive until even a launch-in-progress has cancelled
+        // and reaped its child; never wait synchronously on the main thread.
+        store.shutdownNightWatch { [weak self] in
+            DispatchQueue.main.async {
+                self?.isWaitingForNightWatchTermination = false
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        store.stopNightWatch()
+        store.shutdownNightWatch()
+        store.shutdownFocus()
         radarClient.stop()
         leaderboardClient.stop()
+        newsClient.stop()
         balanceMonitor.stop()
         clientMonitor.stop()
         controlServer.stop()

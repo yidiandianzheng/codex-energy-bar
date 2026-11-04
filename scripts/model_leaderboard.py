@@ -37,8 +37,8 @@ BASE = "/Volumes/SSD-1TB/06-工具与开发/Ai算力条监控"
 DATA_DIR = os.path.join(BASE, "reports", "data")
 SRC_URL = "https://openrouter.ai/api/v1/models"
 RADAR_DAYS = 30
-# 性价比榜只收近半年上线的模型：旧低价模型会长期霸榜，但已无推荐价值。
-VALUE_DAYS = 180
+# 能力 / 性价比 / 价格 / 热度只展示近半年上线的模型；旧模型会长期霸榜。
+RECENT_DAYS = 180
 
 # ---------------------------------------------------------------------------
 # 人工静态能力表（2026-10 基线，需每周人工校准；满分 100 = 当期最强公开模型）
@@ -229,18 +229,19 @@ def rank(rows, now):
         [r for r in rows if r["created"] > 0 and r["created"] >= radar_cutoff],
         key=lambda r: r["created"], reverse=True,
     )
+    recent_cutoff = (now - datetime.timedelta(days=RECENT_DAYS)).timestamp()
+    recent = [r for r in rows if r["created"] >= recent_cutoff]
     cap_all = [r for r in rows if r["score"] and not r["image"] and not r["batch"]]
-    cap = sorted(cap_all, key=lambda r: -r["score"])
-    value_cutoff = (now - datetime.timedelta(days=VALUE_DAYS)).timestamp()
-    valued = [r for r in cap if not r["free"] and r["created"] >= value_cutoff]
+    cap = sorted([r for r in recent if r["score"] and not r["image"] and not r["batch"]], key=lambda r: -r["score"])
+    valued = [r for r in cap if not r["free"]]
     for r in valued:
         r["value"] = r["score"] / r["price"]
     vmax = max((r["value"] for r in valued), default=1) or 1
     for r in valued:
         r["value_index"] = round(r["value"] / vmax * 100, 1)
     value = sorted(valued, key=lambda r: -r["value"])
-    paid = sorted([r for r in rows if not r["free"]], key=lambda r: r["price"])
-    free = sorted([r for r in rows if r["free"]], key=lambda r: -r["context"])
+    paid = sorted([r for r in recent if not r["free"]], key=lambda r: r["price"])
+    free = sorted([r for r in recent if r["free"]], key=lambda r: -r["context"])
     return radar, cap, value, paid, free
 
 
@@ -298,7 +299,10 @@ def render(date_str, source, rows, radar, cap, value, paid, free, now):
     paid[:1] and paid[0].update({"_cols": ["模型", "提供方", "上下文", "混合单价", "输入价", "输出价"]})
     free[:1] and free[0].update({"_cols": ["模型", "提供方", "上下文", "混合单价", "输入价", "输出价"]})
 
-    n_free, n_paid, n_unscored = len(free), len(paid), sum(1 for r in rows if not r["score"])
+    n_free = sum(1 for r in rows if r["free"])
+    n_paid = len(rows) - n_free
+    n_unscored = sum(1 for r in rows if not r["score"])
+    n_scored = sum(1 for r in rows if r["score"] and not r["image"] and not r["batch"])
     newest = max(radar, key=lambda r: r["created"]) if radar else None
 
     doc = f"""<!DOCTYPE html>
@@ -335,15 +339,15 @@ footer {{ margin:26px 0 0; color:var(--muted); font-size:12px; line-height:1.7; 
 </header>
 <div class="kpi">
 <div><b>{len(radar)}</b><span>近 30 天新上线</span></div>
-<div><b>{len(cap)}</b><span>已标定能力分</span></div>
+<div><b>{n_scored}</b><span>已标定能力分</span></div>
 <div><b>{len(value)}</b><span>可算性价比</span></div>
 <div><b>{esc(newest['name']) if newest else '—'}</b><span>最新上线（{newest['created_str'] if newest else '—'}）</span></div>
 </div>
 {section("④ 新秀雷达 · 最近有什么新模型", "按上线时间倒序；★ = 能力分 ≥92 或免费未标定，建议优先试。", radar)}
-{section("① 推理能力榜", "按人工静态能力分降序；★ = 近 30 天新上线。", cap, limit=40)}
-{section("② 性价比榜", f"能力分 ÷ 混合单价，指数 100 = 本榜最强单位成本；只收近 {VALUE_DAYS} 天上线、已标定的收费模型，旧模型仍可在能力/价格榜查看。", value, limit=40)}
-{section("③ 价格榜 · 收费模型", "混合单价升序，越靠前越「能随便造」。", paid, limit=40)}
-{section("③ 价格榜 · 免费模型", f"按上下文长度降序，共 {n_free} 个。", free, limit=40)}
+{section("① 推理能力榜", f"按能力分降序；只显示近 {RECENT_DAYS} 天上线；★ = 近 30 天新上线。", cap, limit=40)}
+{section("② 性价比榜", f"能力分 ÷ 混合单价，指数 100 = 本榜最强单位成本；只收近 {RECENT_DAYS} 天上线、已标定的收费模型。", value, limit=40)}
+{section("③ 价格榜 · 收费模型", f"混合单价升序，越靠前越「能随便造」；只显示近 {RECENT_DAYS} 天上线。", paid, limit=40)}
+{section("③ 价格榜 · 免费模型", f"按上下文长度降序；只显示近 {RECENT_DAYS} 天上线，全量免费共 {n_free} 个。", free, limit=40)}
 <footer>
 口径与局限：价格来自 OpenRouter 聚合的各提供方标价，可能与官网直连价存在差异；能力分是人工静态表，
 新模型（尤其近 30 天上线的）大量处于「待标定」状态，其排序仅供参考，请以实际体验为准。<br>

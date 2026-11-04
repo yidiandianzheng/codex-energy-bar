@@ -5,6 +5,7 @@ struct EnergyRefreshRequest: Equatable {
     var projects = false
     var radar = false
     var leaderboard = false
+    var news = false
     var balances: Set<BalanceProvider> = []
 
     static func forPage(_ mode: EnergyPanelMode, accountID: String) -> Self {
@@ -17,6 +18,7 @@ struct EnergyRefreshRequest: Equatable {
         case .radar: return Self(radar: true)
         case .pricing: return Self()
         case .leaderboard: return Self(leaderboard: true)
+        case .news: return Self(news: true)
         }
     }
 }

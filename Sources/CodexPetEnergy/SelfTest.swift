@@ -17,6 +17,8 @@ enum SelfTest {
         UpgradeSelfTest.check(into: &failures)
         PricingSelfTest.check(into: &failures)
         NightWatchSelfTest.check(into: &failures)
+        WorkSessionSelfTest.check(into: &failures)
+        NewsSelfTest.check(into: &failures)
 
         check(EnergyLogic.remainingPercent(fromUsedPercent: 0) == 100, "0% used should leave 100%", into: &failures)
         check(EnergyLogic.remainingPercent(fromUsedPercent: 66) == 34, "66% used should leave 34%", into: &failures)

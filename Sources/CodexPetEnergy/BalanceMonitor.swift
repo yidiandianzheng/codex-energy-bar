@@ -20,15 +20,20 @@ final class BalanceMonitor {
     private let qoder = QoderBalanceClient()
     private let trae = TraeBalanceClient()
     private let zcode = ZCodeBalanceClient()
-    private let grokBot = CursorBalanceClient()
+    private let grokBot = GrokBotBalanceClient()
     private var timer: DispatchSourceTimer?
+    private var grokResetRefresh: DispatchWorkItem?
+    private var scheduledGrokReset: Date?
     private var inFlight: [BalanceProvider: UUID] = [:]
     private let refreshInterval: TimeInterval
+    private let initialRefreshDelay: TimeInterval
     private let providerTimeout: TimeInterval
     private let fetcher: Fetcher?
 
-    init(refreshInterval: TimeInterval = 300, providerTimeout: TimeInterval = 30, fetcher: Fetcher? = nil) {
+    init(refreshInterval: TimeInterval = 300, providerTimeout: TimeInterval = 30,
+         initialRefreshDelay: TimeInterval = 2, fetcher: Fetcher? = nil) {
         self.refreshInterval = max(1, refreshInterval)
+        self.initialRefreshDelay = max(0, initialRefreshDelay)
         self.providerTimeout = max(0.01, providerTimeout)
         self.fetcher = fetcher
     }
@@ -36,8 +41,11 @@ final class BalanceMonitor {
     func start() {
         queue.async { [self] in
             self.timer?.cancel()
+            self.grokResetRefresh?.cancel()
+            self.grokResetRefresh = nil
+            self.scheduledGrokReset = nil
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + 2, repeating: self.refreshInterval)
+            timer.schedule(deadline: .now() + self.initialRefreshDelay, repeating: self.refreshInterval)
             timer.setEventHandler { [weak self] in self?.performRefresh(providers: Set(BalanceProvider.allCases)) }
             timer.resume()
             self.timer = timer
@@ -48,6 +56,9 @@ final class BalanceMonitor {
         queue.async {
             self.timer?.cancel()
             self.timer = nil
+            self.grokResetRefresh?.cancel()
+            self.grokResetRefresh = nil
+            self.scheduledGrokReset = nil
             self.inFlight.removeAll()
             self.publishRefreshing()
         }
@@ -119,6 +130,9 @@ final class BalanceMonitor {
         inFlight.removeValue(forKey: provider)
         var result = reading
         result.lastAttemptAt = result.lastAttemptAt ?? .now
+        if provider == .grokbot, case .ok = result.state {
+            scheduleGrokResetRefresh(result.billingCycleEnd)
+        }
         let isFinished = inFlight.isEmpty
         DispatchQueue.main.async { [weak self] in
             self?.onReading?(result)
@@ -130,5 +144,28 @@ final class BalanceMonitor {
     private func publishRefreshing() {
         let identifiers = Set(inFlight.keys.map(\.id))
         DispatchQueue.main.async { [weak self] in self?.onRefreshing?(identifiers) }
+    }
+
+    /// A scheduled boundary is a reason to re-read, never proof of recovery.
+    /// The normal five-minute timer remains the fallback after failed reads.
+    private func scheduleGrokResetRefresh(_ date: Date?) {
+        // An in-flight poll can return just after the boundary. Keep the
+        // already scheduled recheck instead of canceling it as "in the past".
+        if date != nil, date == scheduledGrokReset, grokResetRefresh != nil { return }
+        grokResetRefresh?.cancel()
+        grokResetRefresh = nil
+        scheduledGrokReset = nil
+        guard timer != nil, let date else { return }
+        let delay = date.timeIntervalSinceNow
+        guard delay.isFinite, delay > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.timer != nil else { return }
+            self.grokResetRefresh = nil
+            self.scheduledGrokReset = nil
+            self.performRefresh(providers: [.grokbot])
+        }
+        grokResetRefresh = work
+        scheduledGrokReset = date
+        queue.asyncAfter(deadline: .now() + delay + 1, execute: work)
     }
 }

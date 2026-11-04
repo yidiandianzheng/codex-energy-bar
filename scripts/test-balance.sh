@@ -16,11 +16,13 @@ if [[ -n "${CODEX_PET_ENERGY_SDK:-}" ]]; then
     SWIFT_ARGS+=(-sdk "$CODEX_PET_ENERGY_SDK")
 fi
 
-mkdir -p "$TEST_DIR/clang"
+MODULE_CACHE="${CODEX_PET_ENERGY_MODULE_CACHE:-$TEST_DIR/clang}"
+mkdir -p "$MODULE_CACHE"
 
 swiftc "${SWIFT_ARGS[@]}" \
-    -module-cache-path "$TEST_DIR/clang" \
+    -module-cache-path "$MODULE_CACHE" \
     "$ROOT_DIR/Sources/CodexPetEnergy/BalanceModels.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/TokenFormatting.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/QuotaLimitReading.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/AccountVisibility.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/UsageAdvisor.swift" \
@@ -30,6 +32,10 @@ swiftc "${SWIFT_ARGS[@]}" \
     "$ROOT_DIR/Sources/CodexPetEnergy/QwenWorkBalanceClient.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/QoderBalanceClient.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/TraeBalanceClient.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/DuMateBalanceClient.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/ZCodeBalanceClient.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/CursorBalanceClient.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/GrokBotBalanceClient.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/DoubaoBalanceClient.swift" \
     "$TEST_DIR/main.swift" \
     -lsqlite3 \

@@ -4,12 +4,14 @@ import SwiftUI
 /// Components select a role; new sizes and weights belong here, not in individual views.
 enum EnergyTypography {
     enum Mini {
-        static let caption = Font.system(size: 10)
-        static let label = Font.system(size: 10)
-        static let sub = Font.system(size: 10, design: .rounded).monospacedDigit()
-        static let value = Font.system(size: 20, weight: .semibold, design: .rounded).monospacedDigit()
-        static let signal = Font.system(size: 12, weight: .bold, design: .rounded).monospacedDigit()
-        static let unit = Font.system(size: 12, design: .rounded)
+        /// Mini 条是「扫一眼」的表面，字号整体比详情页小一档：
+        /// 标题 9.5、数值 17、单位 11，三行合计约 39 pt，塞得进 50 pt 的行高。
+        static let caption = Font.system(size: 9.5)
+        static let label = Font.system(size: 9.5)
+        static let sub = Font.system(size: 9.5, design: .rounded).monospacedDigit()
+        static let value = Font.system(size: 17, weight: .semibold, design: .rounded).monospacedDigit()
+        static let signal = Font.system(size: 11, weight: .bold, design: .rounded).monospacedDigit()
+        static let unit = Font.system(size: 11, design: .rounded)
     }
 
     enum Detail {

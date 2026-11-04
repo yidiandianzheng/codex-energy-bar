@@ -58,16 +58,43 @@ import SwiftUI
                 """
                 let primary = try JSONDecoder().decode(ResetRadarSources.Primary.self, from: Data(radarJSON.utf8))
                 store.applyRadar(ResetRadarSnapshot(primary: scenario == "errors" ? nil : primary, checkedAt: now, errors: scenario == "errors" ? ["演示：来源暂不可用"] : []))
-                for mode in CommandLine.arguments.contains("--projects-only") ? [EnergyPanelMode.projects] : [EnergyPanelMode.balance, .quota, .projects, .radar, .pricing] {
-                    for account in mode == .quota ? ["codex", "deepseek", "doubao", "workbuddy", "qwenwork", "qoder", "trae"] : ["codex"] {
+                let leaderboardJSON = """
+                {"data":[
+                 {"id":"openai/gpt-6","name":"GPT-6","created":1770000000,"context_length":400000,"pricing":{"prompt":"0.000003","completion":"0.000012"},"architecture":{"output_modalities":["text"]},"description":"演示模型，仅供界面检查。"},
+                 {"id":"anthropic/claude-opus-5.5","name":"Claude Opus 5.5","created":1770000000,"context_length":200000,"pricing":{"prompt":"0.000015","completion":"0.000075"},"architecture":{"output_modalities":["text"]},"description":"演示模型，仅供界面检查。"},
+                 {"id":"google/gemini-4-pro","name":"Gemini 4 Pro","created":1770000000,"context_length":1000000,"pricing":{"prompt":"0.00000125","completion":"0.00001"},"architecture":{"output_modalities":["text"]},"description":"演示模型，仅供界面检查。"},
+                 {"id":"deepseek/deepseek-v5","name":"DeepSeek V5","created":1770000000,"context_length":128000,"pricing":{"prompt":"0.0000003","completion":"0.0000012"},"architecture":{"output_modalities":["text"]},"description":"演示模型，仅供界面检查。"},
+                 {"id":"meta/llama-5-405b","name":"Llama 5 405B","created":1770000000,"context_length":256000,"pricing":{"prompt":"0","completion":"0"},"architecture":{"output_modalities":["text"]},"description":"演示免费模型。"}
+                ]}
+                """
+                let demoModels = try JSONDecoder().decode(OpenRouterModelsResponse.self, from: Data(leaderboardJSON.utf8)).data
+                store.applyLeaderboard(demoModels, supplement: nil, now: now)
+                let demoNews = [
+                    NewsItem(id: "https://example.com/demo-news-1", title: "演示：OpenAI 发布新一代推理模型，长上下文任务明显提速",
+                             url: URL(string: "https://example.com/demo-news-1")!, summary: "这是一条界面演示资讯，用来检查两行标题与两行摘要的排版，不来自真实来源。",
+                             publishedAt: now.addingTimeInterval(-600), source: .openai),
+                    NewsItem(id: "https://example.com/demo-news-2", title: "演示：开源模型在代码基准上追平闭源旗舰",
+                             url: URL(string: "https://example.com/demo-news-2")!, summary: "演示摘要，说明多来源合并后的列表样式。",
+                             publishedAt: now.addingTimeInterval(-3 * 3600), source: .huggingFace),
+                    NewsItem(id: "https://example.com/demo-news-3", title: "演示：国内大模型团队发布多模态新品",
+                             url: URL(string: "https://example.com/demo-news-3")!, summary: nil,
+                             publishedAt: now.addingTimeInterval(-26 * 3600), source: .qbitai),
+                    NewsItem(id: "https://example.com/demo-news-4", title: "演示：没有发布时间的条目排在列表末尾",
+                             url: URL(string: "https://example.com/demo-news-4")!, summary: "演示摘要。",
+                             publishedAt: nil, source: .hackerNews)
+                ]
+                store.applyNews(NewsSnapshot(items: scenario == "errors" ? [] : demoNews, checkedAt: now,
+                                             failures: scenario == "errors" ? NewsSource.allCases.map(\.title) : ["The Verge AI"]))
+                for mode in CommandLine.arguments.contains("--projects-only") ? [EnergyPanelMode.projects] : [EnergyPanelMode.balance, .quota, .projects, .radar, .pricing, .leaderboard, .news] {
+                    for account in mode == .quota ? ["codex", "deepseek", "gemini", "doubao", "workbuddy", "workbuddyintl", "dumate", "qwenwork", "qoder", "trae"] : ["codex"] {
                         store.setMode(mode); store.selectAccount(account)
                         let root = VStack(spacing: 0) {
                             Text("演示数据 · 界面检查").font(.system(size: 11)).foregroundStyle(.secondary).padding(.top, 8)
-                            EnergyDashboardView(store: store, selectMode: { _ in }, refresh: {}, showMore: {}, collapse: {})
-                        }.frame(width: 420, height: 520).background(EnergyVisualStyle.panelBackground)
+                            EnergyDashboardView(store: store, refresh: {}, showMore: {}, collapse: {})
+                        }.frame(width: 420, height: 540).background(EnergyVisualStyle.panelBackground)
                             .environment(\.colorScheme, dark ? .dark : .light)
                         let view = NSHostingView(rootView: root)
-                        let frame = CGRect(x: 0, y: 0, width: 420, height: 520)
+                        let frame = CGRect(x: 0, y: 0, width: 420, height: 540)
                         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
                         window.isReleasedWhenClosed = false
                         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)

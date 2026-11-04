@@ -4,6 +4,8 @@ import SwiftUI
 /// the full reasoning and per-account levels are one click away.
 struct CompactAdviceButton: View {
     let advice: UsageAdvice
+    /// 网格最多展示 6 个账户；超出的账户在总览里查看。
+    var moreAccounts: Int = 0
     let action: () -> Void
     @State private var hovered = false
 
@@ -14,18 +16,24 @@ struct CompactAdviceButton: View {
                     .font(EnergyTypography.Icon.tiny)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                Text(advice.compactText)
+                Text(advice.recommendedID == nil ? advice.compactText : advice.headline)
                     .font(EnergyTypography.Mini.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(1)
                 Spacer(minLength: 0)
+                if moreAccounts > 0 {
+                    Text("其余 \(moreAccounts) 个")
+                        .font(EnergyTypography.Mini.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
                 Image(systemName: "chevron.right")
                     .font(EnergyTypography.Icon.tiny)
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, EnergyPanelLayout.contentInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .background(hovered ? EnergyVisualStyle.hoverFill : .clear)
@@ -33,9 +41,18 @@ struct CompactAdviceButton: View {
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .background(CompactActionRegion(target: .balance))
-        .help("本地规则给出的使用建议：\(advice.detail)")
-        .accessibilityLabel("查看使用建议")
-        .accessibilityValue(advice.compactText)
+        .help(helpText)
+        .accessibilityLabel(moreAccounts > 0 ? "查看使用建议与全部账户" : "查看使用建议")
+        .accessibilityValue(accessibilityValue)
+    }
+
+    private var helpText: String {
+        let more = moreAccounts > 0 ? "；其余 \(moreAccounts) 个账户在总览页查看" : ""
+        return "本地规则给出的使用建议：\(advice.detail)\(more)"
+    }
+
+    private var accessibilityValue: String {
+        moreAccounts > 0 ? "\(advice.compactText)，其余 \(moreAccounts) 个账户在总览页" : advice.compactText
     }
 }
 
@@ -58,7 +75,7 @@ struct CompactTokenButton: View {
                     .lineLimit(1)
                     .minimumScaleFactor(1)
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, EnergyPanelLayout.contentInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .background(hovered ? EnergyVisualStyle.hoverFill : .clear)

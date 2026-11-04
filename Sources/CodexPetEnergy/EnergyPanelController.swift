@@ -16,14 +16,13 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     private let panel: EnergyFloatingPanel
     private var statusItem: NSStatusItem?
     private var modeObserver: AnyCancellable?
-    private var countdownObserver: AnyCancellable?
-    private var pricingRowObserver: AnyCancellable?
     private var compactAccountsObserver: AnyCancellable?
     private var displayedMode: EnergyPanelMode = .compact
     private var suppressAnimations = false
     private var snapshotPath: String?
     private var refreshHostedContent: (() -> Void)?
     private var compactOrigin: CGPoint?
+    private var lastCompactAccountCount = 0
 
     init(store: EnergyStore, refreshBalances: @escaping () -> Void, refreshData: @escaping () -> Void) {
         self.store = store
@@ -32,9 +31,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         panel = EnergyFloatingPanel(
             contentRect: CGRect(origin: .zero, size: EnergyPanelLayout.size(
                 for: .compact,
-                accounts: store.compactBalanceReadings.count,
-                showsCountdown: store.showsResetCountdown,
-                showsPricing: store.showsPricingRow
+                accounts: EnergyPanelLayout.visibleAccountCount(for: store.compactBalanceReadings.count)
             )),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -69,40 +66,27 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
                 self.resize(for: mode)
                 if mode == .balance { self.refreshBalancesIfStale() }
             }
-        countdownObserver = store.$showsResetCountdown.dropFirst().sink { [weak self] visible in
-            guard let self else { return }
-            // Published emits before the store changes. Preserve the compact top edge even
-            // when a countdown appears or disappears while the detail page is open.
-            if self.store.mode != .compact, let origin = self.compactOrigin {
-                let oldHeight = self.panelSize(for: .compact).height
-                let newHeight = self.panelSize(for: .compact, showsCountdown: visible).height
-                self.compactOrigin = CGPoint(x: origin.x, y: origin.y + oldHeight - newHeight)
-            }
-            self.resize(for: self.store.mode, showsCountdown: visible)
-        }
-        pricingRowObserver = store.$showsPricingRow
-            .dropFirst()
-            .sink { [weak self] visible in
-                guard let self else { return }
-                // Keep the compact top edge stable, mirroring the countdown row.
-                if self.store.mode != .compact, let origin = self.compactOrigin {
-                    let oldHeight = self.panelSize(for: .compact).height
-                    let newHeight = self.panelSize(for: .compact, showsPricing: visible).height
-                    self.compactOrigin = CGPoint(x: origin.x, y: origin.y + oldHeight - newHeight)
-                }
-                self.resize(for: self.store.mode, showsPricing: visible)
-            }
+        // The optional status rows (focus / pricing / countdown) share one fixed
+        // 20pt strip, so toggling them no longer changes the window height.
         // Accounts appear/disappear from the compact bar when clients start or
         // quit (or auto-hide is toggled): the window must follow the visible
         // row count, otherwise it keeps a stale height and clips or pads.
         compactAccountsObserver = Publishers.CombineLatest(store.$hiddenBalanceIDs, store.$balances)
             .dropFirst()
+            // Published emits before the stored value changes; calculate after both updates settle.
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in
                 guard let self else { return }
+                let newCount = self.store.compactBalanceReadings.count
+                let oldCount = self.lastCompactAccountCount
+                self.lastCompactAccountCount = newCount
+                let oldRows = EnergyPanelLayout.accountRows(for: oldCount)
+                let newRows = EnergyPanelLayout.accountRows(for: newCount)
+                guard oldRows != newRows else { return }
                 if self.store.mode != .compact, let origin = self.compactOrigin {
-                    let oldHeight = self.panelSize(for: .compact).height
-                    let newHeight = self.panelSize(for: .compact).height
-                    self.compactOrigin = CGPoint(x: origin.x, y: origin.y + oldHeight - newHeight)
+                    let scale = CompactPanelSize.load().scale
+                    let delta = CGFloat(oldRows - newRows) * EnergyPanelLayout.compactAccountRowHeight * scale
+                    self.compactOrigin = CGPoint(x: origin.x, y: origin.y + delta)
                 }
                 self.resize(for: self.store.mode)
             }
@@ -112,6 +96,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         item.button?.target = self
         item.button?.action = #selector(toggleVisibility)
         statusItem = item
+        lastCompactAccountCount = store.compactBalanceReadings.count
         showInitialPanel()
     }
 
@@ -166,8 +151,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         refreshBalances()
     }
 
-    private func resize(for mode: EnergyPanelMode, showsCountdown: Bool? = nil, showsPricing: Bool? = nil) {
-        let size = panelSize(for: mode, showsCountdown: showsCountdown, showsPricing: showsPricing)
+    private func resize(for mode: EnergyPanelMode) {
+        let size = panelSize(for: mode)
         let current = panel.frame
         if mode != .compact, displayedMode == .compact {
             compactOrigin = current.origin
@@ -205,12 +190,10 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         panel.setFrame(PanelFrameLayout.clamped(proposed, to: visible), display: true)
     }
 
-    private func panelSize(for mode: EnergyPanelMode, showsCountdown: Bool? = nil, showsPricing: Bool? = nil) -> CGSize {
+    private func panelSize(for mode: EnergyPanelMode) -> CGSize {
         EnergyPanelLayout.size(
             for: mode,
-            accounts: store.compactBalanceReadings.count,
-            showsCountdown: showsCountdown ?? store.showsResetCountdown,
-            showsPricing: showsPricing ?? store.showsPricingRow
+            accounts: EnergyPanelLayout.visibleAccountCount(for: store.compactBalanceReadings.count)
         )
     }
 
@@ -225,6 +208,27 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         defer { suppressAnimations = false }
         switch request.command {
         case "status": break
+        case "night-watch":
+            switch request.value {
+            case "mode-dark": store.setNightWatchMode(.dark)
+            case "mode-visible": store.setNightWatchMode(.visible)
+            case "on": if !store.isNightWatchActive { store.toggleNightWatch() }
+            case "off": if store.isNightWatchActive { store.stopNightWatch() }
+            case "restore": store.recoverDisplayBrightness()
+            default: return ["ok": false, "error": "无效待命操作"]
+            }
+
+        case "focus":
+            switch request.value {
+            case "start": store.startFocus()
+            case "pause": store.pauseFocus()
+            case "resume": store.resumeFocus()
+            case "skip": store.skipFocusBreak()
+            case "postpone": store.postponeFocusBreak()
+            case "reset": store.resetFocus()
+            default: return ["ok": false, "error": "无效专注操作"]
+            }
+
         case "show":
             guard let mode = EnergyPanelMode(rawValue: request.value ?? "") else {
                 return ["ok": false, "error": "无效页面"]
@@ -293,6 +297,12 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             }
             item["lastSuccessAt"] = reading.updatedAt.map { $0.timeIntervalSince1970 as Any } ?? NSNull()
             item["lastAttemptAt"] = reading.lastAttemptAt.map { $0.timeIntervalSince1970 as Any } ?? NSNull()
+            if reading.id == BalanceProvider.grokbot.id {
+                item["nextResetAt"] = reading.billingCycleEnd.map { $0.timeIntervalSince1970 as Any } ?? NSNull()
+                item["resetObservation"] = reading.resetStatusText.map { $0 as Any } ?? NSNull()
+                item["refreshIntervalSeconds"] = 300
+                item["extraResetProbability"] = NSNull()
+            }
             return item
         }
         let radar: [String: Any] = [
@@ -317,15 +327,28 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             "errors": store.radarSnapshot?.errors ?? []
         ]
         let versionInfo = AppVersionInfo.current
+        let news: [String: Any] = [
+            "count": store.newsSnapshot?.items.count ?? 0,
+            "checkedAt": store.newsSnapshot.map { $0.checkedAt.timeIntervalSince1970 as Any } ?? NSNull(),
+            "failures": store.newsSnapshot?.failures ?? []
+        ]
         var result: [String: Any] = [
             "ok": true, "schemaVersion": 1,
             "build": versionInfo.isPackaged ? versionInfo.buildNumber : "development",
             "version": versionInfo.shortVersion,
             "buildDate": versionInfo.buildDateText.map { $0 as Any } ?? NSNull(),
             "mode": store.mode.rawValue, "selectedAccount": store.selectedAccountID, "visible": panel.isVisible,
+            "lastIntelMode": store.lastIntelMode.rawValue,
             "sizeLevel": CompactPanelSize.load().rawValue,
             "autoHideInactiveAccounts": store.autoHideInactiveAccounts,
             "nightWatch": [
+                "standbyMode": store.nightWatchMode.rawValue,
+                "displaySleepFailed": store.nightWatchDisplaySleepFailed,
+                "displaySleepTimedOut": store.nightWatchDisplaySleepTimedOut,
+                "displaySleepPending": store.nightWatchDisplaySleepPending,
+                "screens": store.nightWatchDisplayStatuses.map { ["id": $0.id, "name": $0.name, "method": $0.method, "state": $0.state, "message": $0.message] },
+                "pendingBrightnessRecovery": store.pendingBrightnessRecovery,
+                "recoveryShortcutAvailable": store.recoveryShortcutAvailable,
                 "active": store.isNightWatchActive,
                 "startedAt": store.nightWatchStartedAt.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
                 "autoStoppedAt": store.nightWatchAutoStoppedAt.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
@@ -335,8 +358,19 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             "frame": ["x": frame.minX, "y": frame.minY, "width": frame.width, "height": frame.height],
             "coordinateSystem": "macOS screen points, primary screen bottom-left origin",
             "countdownRowVisible": store.showsResetCountdown,
+            "focus": [
+                "phase": store.focusState.phase.rawValue,
+                "paused": store.focusState.isPaused,
+                "remainingSeconds": Int(store.focusState.remaining(now: now, settings: store.focusSettings).rounded()),
+                "workMinutes": store.focusSettings.workMinutes,
+                "breakMinutes": store.focusSettings.breakMinutes,
+                "completedRounds": store.focusState.completedRounds,
+                "postponesUsed": store.focusState.postponesUsed,
+                "rowVisible": store.showsFocusRow,
+            ],
             "refreshing": store.currentPageIsRefreshing,
             "radar": radar,
+            "news": news,
             "quota": quota,
             "balances": balances,
             "advice": [
@@ -383,6 +417,12 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         let radarItem = item("打开重置雷达", action: #selector(showRadar))
         radarItem.isEnabled = store.mode != .radar
         menu.addItem(radarItem)
+        let leaderboardItem = item("打开模型榜", action: #selector(showLeaderboard))
+        leaderboardItem.isEnabled = store.mode != .leaderboard
+        menu.addItem(leaderboardItem)
+        let newsItem = item("打开资讯", action: #selector(showNews))
+        newsItem.isEnabled = store.mode != .news
+        menu.addItem(newsItem)
         let pricingItem = item("打开省钱灯", action: #selector(showPricing))
         pricingItem.isEnabled = store.mode != .pricing
         menu.addItem(pricingItem)
@@ -393,11 +433,73 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
 
         menu.addItem(.separator())
         let nightWatchItem = item(
-            store.isNightWatchActive ? "关闭 AI 通宵（恢复系统休眠）" : "开启 AI 通宵（关屏后继续运行）",
+            store.isNightWatchActive ? "关闭 AI 24小时待命（恢复系统休眠）" : "开启 AI 24小时待命",
             action: #selector(toggleNightWatch))
         nightWatchItem.state = store.isNightWatchActive ? .on : .off
-        nightWatchItem.toolTip = "夜间 AI 通宵模式：系统保持唤醒并立即关闭显示器；使用电池且电量不高于 15% 时自动关闭；合上 MacBook 上盖仍会休眠，建议连接电源。"
+        nightWatchItem.toolTip = "熄屏待命让显示器真正休眠、电脑继续运行；唤醒后可能需要解锁。可视待命保持屏幕亮着。"
         menu.addItem(nightWatchItem)
+        let modeItem = NSMenuItem(title: "待命方式：\(store.nightWatchMode.title)", action: nil, keyEquivalent: "")
+        let modeMenu = NSMenu(title: "待命方式")
+        for mode in NightWatchMode.allCases {
+            let option = item(mode.title, action: #selector(changeNightWatchMode(_:)))
+            option.representedObject = mode.rawValue
+            option.state = store.nightWatchMode == mode ? .on : .off
+            modeMenu.addItem(option)
+        }
+        modeItem.submenu = modeMenu
+        menu.addItem(modeItem)
+        for report in store.nightWatchDisplayStatuses {
+            let status = NSMenuItem(title: "\(report.name)：\(report.message)", action: nil, keyEquivalent: "")
+            status.isEnabled = false
+            menu.addItem(status)
+        }
+        if store.pendingBrightnessRecovery {
+            let recover = item("恢复旧版屏幕亮度并退出待命", action: #selector(recoverDisplayBrightness))
+            recover.keyEquivalent = "r"
+            recover.keyEquivalentModifierMask = [.command, .option, .control]
+            menu.addItem(recover)
+            if !store.recoveryShortcutAvailable {
+                let warning = NSMenuItem(title: "全局恢复快捷键不可用，请使用此菜单", action: nil, keyEquivalent: "")
+                warning.isEnabled = false
+                menu.addItem(warning)
+            }
+        }
+
+        menu.addItem(.separator())
+        menu.addItem(item(focusActionTitle, action: #selector(toggleFocus)))
+        if store.focusState.phase == .resting {
+            menu.addItem(item("跳过本次休息", action: #selector(skipFocusBreak)))
+            if store.focusState.postponesUsed < 1 {
+                menu.addItem(item("推迟休息 5 分钟", action: #selector(postponeFocusBreak)))
+            }
+        }
+        let workItem = NSMenuItem(title: "专注时长：\(store.focusSettings.workMinutes) 分钟", action: nil, keyEquivalent: "")
+        let workMenu = NSMenu(title: "专注时长")
+        for minutes in WorkSessionSettings.workChoices {
+            let option = item("\(minutes) 分钟", action: #selector(changeFocusWorkMinutes(_:)))
+            option.representedObject = minutes
+            option.state = store.focusSettings.workMinutes == minutes ? .on : .off
+            workMenu.addItem(option)
+        }
+        workItem.submenu = workMenu
+        menu.addItem(workItem)
+        let breakItem = NSMenuItem(title: "休息时长：\(store.focusSettings.breakMinutes) 分钟", action: nil, keyEquivalent: "")
+        let breakMenu = NSMenu(title: "休息时长")
+        for minutes in WorkSessionSettings.breakChoices {
+            let option = item("\(minutes) 分钟", action: #selector(changeFocusBreakMinutes(_:)))
+            option.representedObject = minutes
+            option.state = store.focusSettings.breakMinutes == minutes ? .on : .off
+            breakMenu.addItem(option)
+        }
+        breakItem.submenu = breakMenu
+        menu.addItem(breakItem)
+        let resetFocusItem = item("重置专注计时", action: #selector(resetFocus))
+        resetFocusItem.isEnabled = store.focusState.isActive
+        menu.addItem(resetFocusItem)
+        let focusRowItem = item("在 Mini 条显示专注倒计时", action: #selector(toggleFocusRow))
+        focusRowItem.state = store.showsFocusRow ? .on : .off
+        focusRowItem.toolTip = "关闭后专注计时仍在后台运行，到点照样响铃；只是 Mini 条不再占一行。"
+        menu.addItem(focusRowItem)
 
         menu.addItem(.separator())
         for size in CompactPanelSize.allCases {
@@ -430,6 +532,17 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         return item
     }
 
+    /// 菜单里的专注主入口：标题跟着当前阶段变化，点一下就是最可能的下一步。
+    private var focusActionTitle: String {
+        let remaining = store.focusRemainingText
+        if store.focusState.isPaused { return "继续专注（剩余 \(remaining)）" }
+        switch store.focusState.phase {
+        case .idle: return "开始专注 \(store.focusSettings.workMinutes) 分钟"
+        case .working: return "暂停专注（剩余 \(remaining)）"
+        case .resting: return "结束休息，开始下一轮（剩余 \(remaining)）"
+        }
+    }
+
     private func showMore() {
         guard let view = panel.contentView else { return }
         makeMenu().popUp(positioning: nil, at: CGPoint(x: view.bounds.maxX - 60, y: view.bounds.maxY - 42), in: view)
@@ -452,6 +565,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func showRadar() { store.setMode(.radar) }
+    @objc private func showLeaderboard() { store.setMode(.leaderboard) }
+    @objc private func showNews() { store.setMode(.news) }
     @objc private func showBalance() { store.setMode(.balance) }
     @objc private func showQuota() { store.setMode(.quota) }
     @objc private func showProjects() { store.setMode(.projects) }
@@ -484,8 +599,52 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         refreshHostedContent?()
     }
 
+    @objc private func changeNightWatchMode(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String, let mode = NightWatchMode(rawValue: value) else { return }
+        store.setNightWatchMode(mode)
+    }
+
+    @objc private func recoverDisplayBrightness() { store.recoverDisplayBrightness() }
+
     @objc private func toggleNightWatch() {
         store.toggleNightWatch()
+        refreshHostedContent?()
+    }
+
+    @objc private func toggleFocus() {
+        store.toggleFocus()
+        refreshHostedContent?()
+    }
+
+    @objc private func skipFocusBreak() {
+        store.skipFocusBreak()
+        refreshHostedContent?()
+    }
+
+    @objc private func postponeFocusBreak() {
+        store.postponeFocusBreak()
+        refreshHostedContent?()
+    }
+
+    @objc private func resetFocus() {
+        store.resetFocus()
+        refreshHostedContent?()
+    }
+
+    @objc private func toggleFocusRow() {
+        store.setShowsFocusRow(!store.showsFocusRow)
+        refreshHostedContent?()
+    }
+
+    @objc private func changeFocusWorkMinutes(_ sender: NSMenuItem) {
+        guard let minutes = sender.representedObject as? Int else { return }
+        store.setFocusWorkMinutes(minutes)
+        refreshHostedContent?()
+    }
+
+    @objc private func changeFocusBreakMinutes(_ sender: NSMenuItem) {
+        guard let minutes = sender.representedObject as? Int else { return }
+        store.setFocusBreakMinutes(minutes)
         refreshHostedContent?()
     }
 

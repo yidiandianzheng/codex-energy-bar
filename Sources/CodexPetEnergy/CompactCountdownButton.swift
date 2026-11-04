@@ -2,29 +2,20 @@ import SwiftUI
 
 struct CompactCountdownButton: View {
     let snapshot: ResetRadarSnapshot?
+    /// 状态条形态：由 `EnergyPanelLayout.statusStripPresentation(for:)` 按实际项数决定。
+    var presentation: EnergyPanelLayout.StatusStripItemStyle = .full
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             Button(action: action) {
-                HStack(spacing: 5) {
-                    Image(systemName: "timer").font(EnergyTypography.Icon.compact)
-                        .foregroundStyle(.secondary)
-                    if let target = snapshot?.countdownTarget(now: context.date), target > context.date {
-                        Text("来源预告倒计时")
-                            .font(EnergyTypography.Mini.label).foregroundStyle(.secondary).fixedSize()
-                    }
-                    Text(snapshot?.countdownValue(now: context.date) ?? "预告待更新")
-                        .font(EnergyTypography.Mini.signal)
-                        .foregroundStyle(.primary)
-                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
-                    Spacer(minLength: 0)
-                }
-                .foregroundStyle(EnergyVisualStyle.computeAccent)
-                .padding(.horizontal, 8).frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .background(hovered ? EnergyVisualStyle.hoverFill : .clear)
+                content(now: context.date)
+                    .foregroundStyle(EnergyVisualStyle.computeAccent)
+                    .padding(.horizontal, presentation == .full ? 8 : 6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .background(hovered ? EnergyVisualStyle.hoverFill : .clear)
             }
             .buttonStyle(.plain).onHover { hovered = $0 }
             .background(CompactActionRegion(target: .radar))
@@ -32,5 +23,50 @@ struct CompactCountdownButton: View {
             .accessibilityLabel("来源预告倒计时，查看预告依据")
             .accessibilityValue(snapshot?.countdownText(now: context.date) ?? "预告待更新")
         }
+    }
+
+    @ViewBuilder
+    private func content(now: Date) -> some View {
+        switch presentation {
+        case .full:
+            HStack(spacing: 5) {
+                icon
+                if let target = snapshot?.countdownTarget(now: now), target > now {
+                    Text("来源预告倒计时")
+                        .font(EnergyTypography.Mini.label).foregroundStyle(.secondary).fixedSize()
+                }
+                Text(value(now: now))
+                    .font(EnergyTypography.Mini.signal)
+                    .foregroundStyle(.primary)
+                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
+            }
+        case .compact:
+            HStack(spacing: 5) {
+                icon
+                Text(value(now: now))
+                    .font(EnergyTypography.Mini.signal)
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+        case .icon:
+            HStack(spacing: 0) {
+                icon
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func value(now: Date) -> String {
+        snapshot?.countdownValue(now: now) ?? "预告待更新"
+    }
+
+    private var icon: some View {
+        Image(systemName: "clock.arrow.circlepath")
+            .font(EnergyTypography.Icon.compact)
+            .foregroundStyle(.secondary)
     }
 }

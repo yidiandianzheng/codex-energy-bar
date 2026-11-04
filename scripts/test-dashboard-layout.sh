@@ -18,4 +18,6 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 SOURCES=(Sources/CodexPetEnergy/*.swift)
 SOURCES=(${SOURCES:#Sources/CodexPetEnergy/main.swift})
 swiftc -parse-as-library -sdk "$SDK" -module-cache-path "$TEST_ROOT/cache" "${SOURCES[@]}" Tests/DashboardSnapshots.swift -o "$APP/Contents/MacOS/DashboardDemo"
-"$APP/Contents/MacOS/DashboardDemo" "$FIXTURE_DIR" "${@:2}"
+# 演示数据会写榜单/资讯缓存，重定向用户目录避免覆盖真实缓存。
+mkdir -p "$TEST_ROOT/home"
+CFFIXED_USER_HOME="$TEST_ROOT/home" HOME="$TEST_ROOT/home" "$APP/Contents/MacOS/DashboardDemo" "$FIXTURE_DIR" "${@:2}"

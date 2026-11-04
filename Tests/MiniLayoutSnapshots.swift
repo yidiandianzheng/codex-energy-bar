@@ -7,13 +7,14 @@ struct MiniLayoutSnapshots {
     @MainActor static func main() throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        verifyLayoutContract()
         if !CommandLine.arguments.contains("--spot-check") { verifyInteractions() }
         if CommandLine.arguments.contains("--interaction-only") { return }
         let destination = URL(fileURLWithPath: CommandLine.arguments[1])
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         for dark in [false, true] {
             for size in CommandLine.arguments.contains("--spot-check") ? [CompactPanelSize.level1] : CompactPanelSize.allCases {
-                for scenario in CommandLine.arguments.contains("--spot-check") ? ["full", "large-values", "error"] : ["full", "no-watch", "error", "watch-no-odds", "reference", "average", "countdown", "countdown-days", "countdown-due", "codex-only", "pricing", "night", "night-notice"] {
+                for scenario in CommandLine.arguments.contains("--spot-check") ? ["full", "large-values", "error"] : ["full", "empty", "no-watch", "error", "watch-no-odds", "reference", "average", "countdown", "countdown-days", "countdown-due", "codex-only", "pricing", "focus", "focus-break", "night", "night-notice", "night-confirm"] {
                     let failure = scenario == "error"
                     let scale = size.scale
                     let limits = [QuotaLimitReading(id: "codex-primary", title: "5 小时", remainingPercent: 75,
@@ -75,8 +76,14 @@ struct MiniLayoutSnapshots {
                         readings[8] = BalanceProvider.dumate.failed("演示：读取失败")
                     }
                     // Auto-hide worst case: the bar keeps only the primary account.
-                    let visibleReadings = scenario == "codex-only" ? [codex] : readings
-                    let advice = AIUsageAdvisor.advise(readings: visibleReadings)
+                    let barReadings: [BalanceReading]
+                    switch scenario {
+                    case "codex-only": barReadings = [codex]
+                    case "empty": barReadings = []
+                    default: barReadings = readings
+                    }
+                    let visibleReadings = EnergyPanelLayout.visibleAccounts(barReadings)
+                    let advice = AIUsageAdvisor.advise(readings: barReadings)
                     let watch = ["full", "watch-no-odds", "average"].contains(scenario) ? "{\"reset_chance_percent\":75,\"forecast_window\":\"next 24 hours\",\"observed_at\":\"\(formatter.string(from: now))\",\"expires_at\":\"\(formatter.string(from: now.addingTimeInterval(1800)))\",\"text\":\"Visual fixture only\",\"source\":{}}" : "null"
                     let primaryJSON = "{\"data\":{\"active_watch\":\(watch)},\"meta\":{\"generated_at\":\"\(formatter.string(from: now))\"}}"
                     var radar = ResetRadarSnapshot(primary: failure ? nil : try JSONDecoder().decode(ResetRadarSources.Primary.self, from: Data(primaryJSON.utf8)),
@@ -102,20 +109,38 @@ struct MiniLayoutSnapshots {
                     }
                     let countdown = radar.countdownTarget(now: .now) != nil
                     let showsPricing = scenario == "pricing"
+                    let showsFocus = scenario == "focus" || scenario == "focus-break"
+                    let focusState: WorkSessionState = {
+                        switch scenario {
+                        case "focus":
+                            return WorkSessionState(phase: .working, deadline: Date().addingTimeInterval(2527), completedRounds: 1)
+                        case "focus-break":
+                            return WorkSessionState(phase: .resting, deadline: Date().addingTimeInterval(178),
+                                                    completedRounds: 2, postponesUsed: 1)
+                        default:
+                            return WorkSessionState()
+                        }
+                    }()
                     let nightWatchActive = scenario == "night"
+                    let nightWatchConfirming = scenario == "night-confirm"
                     let nightWatchNotice = scenario == "night-notice" ? "电量 9%，已自动关闭" : nil
                     let base = EnergyPanelLayout.compactBaseSize(accounts: visibleReadings.count,
-                        showsCountdown: countdown, showsPricing: showsPricing)
-                    let root = CompactEnergyBar(readings: visibleReadings, advice: advice,
+                        showsCountdown: countdown, showsPricing: showsPricing, showsFocus: showsFocus)
+                    let root = CompactEnergyBar(readings: barReadings, advice: advice,
                         todayTokens: 1_234_500_000_000, projectError: failure ? "同步失败" : nil,
                         showAccount: { _ in }, showAccounts: {}, showProjects: {},
                         radarSnapshot: radar, showsCountdown: countdown, showRadar: {},
                         pricingSnapshot: showsPricing ? PricingEngine.snapshot(at: now, catalog: .builtIn) : nil,
                         showsPricing: showsPricing, showPricing: {},
                         nightWatchActive: nightWatchActive,
-                        nightWatchElapsed: nightWatchActive ? "已开启 2 小时 13 分" : nil,
+                        nightWatchConfirming: nightWatchConfirming,
+                        nightWatchConfirmRemaining: nightWatchConfirming ? 3 : 0,
+                        nightWatchElapsed: nightWatchActive ? "已待命 2 小时 13 分" : nil,
                         nightWatchNotice: nightWatchNotice,
-                        toggleNightWatch: {})
+                        toggleNightWatch: {},
+                        focusState: focusState,
+                        showsFocus: showsFocus,
+                        toggleFocus: {})
                         .frame(width: base.width, height: base.height)
                         .scaleEffect(scale, anchor: .topLeading)
                         .frame(width: base.width * scale, height: base.height * scale, alignment: .topLeading)
@@ -132,9 +157,23 @@ struct MiniLayoutSnapshots {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
                     view.layoutSubtreeIfNeeded()
                     let regions = markers(in: view)
-                    precondition(regions.count == visibleReadings.count + 4 + (countdown ? 1 : 0) + (showsPricing ? 1 : 0),
+                    precondition(regions.count == visibleReadings.count + 4 + (countdown ? 1 : 0) + (showsPricing ? 1 : 0) + (showsFocus ? 1 : 0),
                                  "Every visible button must publish a layout marker")
                     let rects = regions.map { $0.convert($0.bounds, to: view) }
+                    // Long names/values must not change row height or column width.
+                    let accountRects = regions.compactMap { region -> CGRect? in
+                        guard case .account = region.target else { return nil }
+                        return region.convert(region.bounds, to: view)
+                    }
+                    precondition(accountRects.count == visibleReadings.count, "Only the visible accounts may render")
+                    for rect in accountRects {
+                        precondition(abs(rect.height - EnergyPanelLayout.compactAccountRowHeight * scale) < 0.01,
+                                     "Account row height must stay fixed in \(scenario)")
+                    }
+                    if let firstWidth = accountRects.first?.width {
+                        precondition(accountRects.allSatisfy { abs($0.width - firstWidth) < 0.01 },
+                                     "Account column width must stay fixed in \(scenario)")
+                    }
                     for (index, rect) in rects.enumerated() where !frame.insetBy(dx: -0.5, dy: -0.5).contains(rect) {
                         let line = "DEBUG overflow \(dark ? "dark" : "light")-\(size.rawValue)-\(scenario) idx=\(index) rect=\(rect) frame=\(frame)\n"
                         FileHandle.standardError.write(Data(line.utf8))
@@ -161,6 +200,64 @@ struct MiniLayoutSnapshots {
 
 
 extension MiniLayoutSnapshots {
+    /// Layout contract: the grid shows at most 6 accounts in two rows and the
+    /// optional status rows never add height.
+    static func verifyLayoutContract() {
+        let expected: [(accounts: Int, rows: Int)] = [(0, 1), (1, 1), (3, 1), (4, 2), (6, 2), (7, 2), (9, 2)]
+        for item in expected {
+            let visible = EnergyPanelLayout.visibleAccountCount(for: item.accounts)
+            let hidden = EnergyPanelLayout.hiddenAccountCount(for: item.accounts)
+            precondition(visible == min(item.accounts, 6), "visible account count")
+            precondition(hidden == max(item.accounts - 6, 0), "hidden account count")
+            precondition(EnergyPanelLayout.accountRows(for: item.accounts) == item.rows, "row count for \(item.accounts)")
+            let base = EnergyPanelLayout.compactBaseSize(accounts: item.accounts, showsCountdown: false)
+            let fixedHeight = CGFloat(item.rows) * EnergyPanelLayout.compactAccountRowHeight
+                + EnergyPanelLayout.compactGridVerticalPadding
+                + EnergyPanelLayout.compactFooterHeight
+                + EnergyPanelLayout.dragGrabberHeight
+            precondition(abs(base.height - fixedHeight) < 0.001, "height formula for \(item.accounts)")
+            for mask in 0..<8 {
+                let toggled = EnergyPanelLayout.compactBaseSize(
+                    accounts: item.accounts,
+                    showsCountdown: mask & 1 != 0,
+                    showsPricing: mask & 2 != 0,
+                    showsFocus: mask & 4 != 0)
+                precondition(toggled == base, "optional status rows must not change height at \(item.accounts) mask \(mask)")
+            }
+            for size in CompactPanelSize.allCases {
+                let expectedSize = EnergyPanelLayout.size(for: .compact, accounts: item.accounts, compactSize: size)
+                for mask in 0..<8 {
+                    let scaled = EnergyPanelLayout.size(
+                        for: .compact, accounts: item.accounts, compactSize: size,
+                        showsCountdown: mask & 1 != 0, showsPricing: mask & 2 != 0, showsFocus: mask & 4 != 0)
+                    precondition(scaled == expectedSize, "scaled optional rows must not change size")
+                }
+            }
+            print("PASS layout accounts=\(item.accounts) visible=\(visible) rows=\(item.rows) height=\(base.height) hidden=\(hidden)")
+        }
+        let ids = (0..<9).map { "account-\($0)" }
+        precondition(EnergyPanelLayout.visibleAccounts(ids) == Array(ids.prefix(6)), "readings order is preserved")
+        // A recommendation outside the first six must not survive into the bar.
+        let now = Date()
+        let failures = (0..<6).map { index in
+            BalanceReading(id: "hidden-\(index)", title: "隐藏 \(index)", systemImage: "circle",
+                valueText: nil, unitPrefix: nil, unitSuffix: nil, caption: nil, detail: nil,
+                percent: nil, windows: [], state: .failed("演示"), sourceURL: nil, updatedAt: nil)
+        }
+        let strong = BalanceReading(id: "doubao", title: "豆包", systemImage: "circle",
+            valueText: "90", unitPrefix: nil, unitSuffix: "%", caption: nil, detail: nil,
+            percent: 90,
+            windows: [BalanceWindowReading(id: "H5", title: "5 小时", remainingPercent: 90, resetAt: nil, isPrimary: true)],
+            state: .ok, sourceURL: nil, updatedAt: now)
+        let all = failures + [strong]
+        let fullAdvice = AIUsageAdvisor.advise(readings: all, now: now)
+        precondition(fullAdvice.recommendedID == strong.id, "fixture must recommend the seventh account")
+        let clippedAdvice = CompactEnergyBar.effectiveAdvice(for: all, fallback: fullAdvice, now: now)
+        precondition(clippedAdvice.recommendedID == nil,
+                     "a hidden recommendation must not appear in the six-account grid")
+        print("PASS layout visible advice stays within the first six accounts")
+    }
+
     /// Exercises the actual AppKit wrapper, not only its pointer math helper.
     @MainActor static func verifyInteractions() {
         // Ask only this fixture process to construct its SwiftUI accessibility tree.

@@ -206,7 +206,7 @@ struct ModelLeaderboardDetailView: View {
     }
 
     private func footer(_ snapshot: LeaderboardSnapshot) -> some View {
-        Text("口径：混合单价 = 0.75×输入 + 0.25×输出（$/M token）；性价比 = 能力分 ÷ 混合单价，指数 100 = 本榜最强。性价比榜只收近半年上线的已标定模型，更早的旧模型仍可在能力/价格榜查看。价格来自 OpenRouter 聚合标价，可能与官网直连价有差异；能力分为人工静态表（2026-10 基线），新模型多为待标定，请以实际体验为准。免费 \(snapshot.freeCount) 个 / 收费 \(snapshot.paidCount) 个。")
+        Text("口径：混合单价 = 0.75×输入 + 0.25×输出（$/M token）；性价比 = 能力分 ÷ 混合单价，指数 100 = 本榜最强。能力 / 性价比 / 价格 / 热度只显示近半年上线的模型，旧模型不再霸榜；只有雷达看近 30 天新上线。价格来自 OpenRouter 聚合标价，可能与官网直连价有差异；能力分为人工静态表（2026-10 基线），新模型多为待标定，请以实际体验为准。免费 \(snapshot.freeCount) 个 / 收费 \(snapshot.paidCount) 个。")
             .font(EnergyTypography.Detail.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

@@ -5,9 +5,11 @@ TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/compute-ring-reliability.XXXXXX")
 trap 'rm -rf "$TEST_DIR"' EXIT
 cp "$ROOT_DIR/Tests/ReliabilityTests.swift" "$TEST_DIR/main.swift"
 SWIFT_ARGS=(-swift-version 5 -sdk "${CODEX_PET_ENERGY_SDK:-$(xcrun --show-sdk-path)}")
-mkdir -p "$TEST_DIR/clang"
-swiftc "${SWIFT_ARGS[@]}" -module-cache-path "$TEST_DIR/clang" \
+MODULE_CACHE="${CODEX_PET_ENERGY_MODULE_CACHE:-$TEST_DIR/clang}"
+mkdir -p "$MODULE_CACHE"
+swiftc "${SWIFT_ARGS[@]}" -module-cache-path "$MODULE_CACHE" \
   "$ROOT_DIR/Sources/CodexPetEnergy/BalanceModels.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/TokenFormatting.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/QuotaLimitReading.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/AccountVisibility.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/BalanceConfig.swift" \
@@ -20,6 +22,9 @@ swiftc "${SWIFT_ARGS[@]}" -module-cache-path "$TEST_DIR/clang" \
   "$ROOT_DIR/Sources/CodexPetEnergy/QwenWorkBalanceClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/QoderBalanceClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/TraeBalanceClient.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/ZCodeBalanceClient.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/CursorBalanceClient.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/GrokBotBalanceClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/ResetRadarSources.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/ResetReferenceForecast.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/ResetRadarSnapshot.swift" \

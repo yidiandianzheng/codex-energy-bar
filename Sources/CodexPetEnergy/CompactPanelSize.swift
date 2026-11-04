@@ -2,6 +2,9 @@ import CoreGraphics
 import Foundation
 
 enum CompactPanelSize: String, CaseIterable, Identifiable {
+    /// 比标准档再小一档：整个面板（含字号）等比缩到 90%，
+    /// 给「标准档还是有点占地方」的屏幕上留一条退路。
+    case level0
     case level1
     case level2
     case level3
@@ -16,6 +19,7 @@ enum CompactPanelSize: String, CaseIterable, Identifiable {
 
     var scale: CGFloat {
         switch self {
+        case .level0: 0.90
         case .level1: 1.00
         case .level2: 1.08
         case .level3: 1.16
@@ -26,6 +30,7 @@ enum CompactPanelSize: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .level0: "0档 · 界面 -10%"
         case .level1: "1档 · 标准界面"
         case .level2: "2档 · 界面 +8%"
         case .level3: "3档 · 界面 +16%"

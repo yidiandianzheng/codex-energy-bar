@@ -63,8 +63,9 @@ struct AccountOverviewPanel: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .trailing)
             VStack(alignment: .trailing, spacing: 5) {
-                Text(usage(reading)).font(EnergyTypography.Detail.label).lineLimit(2)
-                Text(usagePeriod(reading))
+                Text(reading.id == BalanceReading.codexID ? usage(reading).replacingOccurrences(of: " Token", with: "") : usage(reading))
+                    .font(EnergyTypography.Detail.label).lineLimit(2)
+                Text(reading.id == BalanceReading.codexID && usage(reading) != "—" ? "Token · 今日·本机" : usagePeriod(reading))
                     .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
             }.frame(width: 78, alignment: .trailing)
             Text(reset(reading)).font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
@@ -90,6 +91,7 @@ struct AccountOverviewPanel: View {
 
     private func usagePeriod(_ reading: BalanceReading) -> String {
         if case .stale = reading.state { return "上次数据" }
+        if reading.id == "grokbot" { return "本周期" }
         if reading.id == "doubao" || reading.id == "gemini" { return "本窗口" }
         if reading.hasReading && todayUsage.valueText(for: reading.id) == nil {
             return (reading.id == "workbuddy" || reading.id == "workbuddyintl"
@@ -102,7 +104,7 @@ struct AccountOverviewPanel: View {
     private func usage(_ reading: BalanceReading) -> String {
         guard reading.hasReading else { return "—" }
         if case .stale = reading.state { return "—" }
-        if reading.id == "doubao" || reading.id == "gemini", let percent = reading.percent { return "\(max(0, 100 - percent))%" }
+        if reading.id == "doubao" || reading.id == "gemini" || reading.id == "grokbot", let percent = reading.percent { return "\(max(0, 100 - percent))%" }
         guard let value = todayUsage.valueText(for: reading.id) else { return "—" }
         switch reading.id {
         case BalanceReading.codexID: return value + " Token"

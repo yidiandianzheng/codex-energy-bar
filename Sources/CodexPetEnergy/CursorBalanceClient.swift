@@ -3,15 +3,9 @@ import Foundation
 import Security
 import SQLite3
 
-/// Grok Bot 是 Cursor 系的桌面客户端，用量和 Cursor 套餐共用一份账。
-/// 它的 token 只封在自家钥匙串里，所以这里读 Cursor 自己的登录态：
-///
-/// `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 的
-/// `cursorAuth/accessToken` 是 `cursor-safe-storage:v1:` + base64(Electron
-/// safeStorage 密文)。密文是 Chromium 的 `v10` 方案：钥匙串条目
-/// 「Cursor Safe Storage / Cursor Key」里的口令经 PBKDF2-HMAC-SHA1
-/// （salt `saltysalt`、1003 轮、16 字节）派生出 AES-128-CBC 密钥，
-/// IV 是 16 个空格。token 只在内存中存在，只发给 api2.cursor.sh。
+/// Legacy Cursor account reader retained for parser compatibility tests.
+/// Live Grok Bot readings use GrokBotCredentialVault and its active account.
+/// Chromium safeStorage derivation/decryption helpers below are also reused by it.
 struct CursorVaultError: Error {
     let message: String
 }
