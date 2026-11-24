@@ -285,6 +285,9 @@ enum GeminiUsageParser {
             let remaining: Int
             let resetAt: Date?
             let order: Int
+            /// The pool type names its own cycle; unknown pools stay nil so the
+            /// pace check says "窗口长度未知" instead of assuming five hours.
+            let durationMins: Int?
         }
 
         var candidates: [Candidate] = []
@@ -297,16 +300,20 @@ enum GeminiUsageParser {
             let resetAt = isoDate(gxu["windowRefreshesAt"])
             let title: String
             let order: Int
+            let durationMins: Int?
             switch poolType {
             case "GXU_FIVE_HOURLY":
                 title = "当前用量（5 小时）"
                 order = 0
+                durationMins = 300
             case "GXU_WEEKLY":
                 title = "每周限额"
                 order = 1
+                durationMins = 10_080
             default:
                 title = (gxu["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? poolType
                 order = 2
+                durationMins = nil
             }
             candidates.append(Candidate(
                 id: poolType == "GXU_FIVE_HOURLY" ? fiveHourID
@@ -314,7 +321,8 @@ enum GeminiUsageParser {
                 title: title,
                 remaining: remaining,
                 resetAt: resetAt,
-                order: order
+                order: order,
+                durationMins: durationMins
             ))
         }
 
@@ -330,7 +338,8 @@ enum GeminiUsageParser {
                 title: candidate.title,
                 remainingPercent: candidate.remaining,
                 resetAt: candidate.resetAt,
-                isPrimary: candidate.id == primary.id
+                isPrimary: candidate.id == primary.id,
+                durationMins: candidate.durationMins
             )
         }
 

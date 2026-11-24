@@ -4,7 +4,7 @@ import SwiftUI
 /// the full reasoning and per-account levels are one click away.
 struct CompactAdviceButton: View {
     let advice: UsageAdvice
-    /// 网格最多展示 6 个账户；超出的账户在总览里查看。
+    /// 网格最多展示 12 个账户；超出的账户在总览里查看。
     var moreAccounts: Int = 0
     let action: () -> Void
     @State private var hovered = false

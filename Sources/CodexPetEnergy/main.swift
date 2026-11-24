@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let leaderboardClient = ModelLeaderboardClient()
     private let newsClient = NewsClient()
     private let balanceMonitor = BalanceMonitor()
+    private let videoMonitor = VideoComputeMonitor()
     private let clientMonitor = ClientRunningMonitor()
     private var panelController: EnergyPanelController?
     private let controlServer = LocalControlServer()
@@ -67,6 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.rateLimitClient.refresh()
                 }
                 if !request.balances.isEmpty { self.balanceMonitor.refresh(providers: request.balances) }
+                if request.system { self.store.refreshSystemMetrics() }
+                // 顶部刷新顺带刷新视频算力；单飞保证不会并发打接口。
+                // 系统页的刷新只读本机计数，不顺带打网络。
+                if !request.isSystemOnly { self.videoMonitor.refresh() }
             }
         )
 
@@ -94,12 +99,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         balanceMonitor.onRefreshing = { [weak self] ids in self?.store.setRefreshingBalances(ids) }
         balanceMonitor.onReading = { [weak self] reading in self?.store.applyBalance(reading) }
         balanceMonitor.onFinished = { [weak self] in self?.store.finishBalanceRefresh() }
+        videoMonitor.onLoading = { [weak self] in self?.store.beginVideoComputeRefresh() }
+        videoMonitor.onSnapshot = { [weak self] snapshot in self?.store.applyVideoCompute(snapshot) }
         store.beginRefresh()
         store.beginProjectRefresh()
         store.beginBalanceRefresh()
+        store.beginVideoComputeRefresh()
         rateLimitClient.start()
         projectUsageMonitor.start()
         balanceMonitor.start()
+        videoMonitor.start()
         do {
             try controlServer.start { [weak self] request in
                 self?.panelController?.control(request) ?? ["ok": false, "error": "窗口未就绪"]
@@ -124,10 +133,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         store.shutdownNightWatch()
         store.shutdownFocus()
+        store.shutdownSystemMonitoring()
         radarClient.stop()
         leaderboardClient.stop()
         newsClient.stop()
         balanceMonitor.stop()
+        videoMonitor.stop()
         clientMonitor.stop()
         controlServer.stop()
         rateLimitClient.stop()
@@ -135,9 +146,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-if CommandLine.arguments.dropFirst().first == "--cli" {
-    exit(EnergyCLI.run(Array(CommandLine.arguments.dropFirst(2))))
-} else if CommandLine.arguments.contains("--self-test") {
+let launchArguments = Array(CommandLine.arguments.dropFirst())
+if launchArguments.first == "--cli" {
+    exit(EnergyCLI.run(Array(launchArguments.dropFirst())))
+} else if launchArguments.contains("--api-serve") {
+    // 本地只读 HTTP API 子进程：不建窗口、不启动 AppKit，只转发只读命令。
+    exit(LocalAPIRunner.serve())
+} else if launchArguments.contains("--mcp") {
+    // MCP stdio：stdout 只写 JSON-RPC，日志走 stderr。
+    exit(MCPServer.run())
+} else if let index = launchArguments.firstIndex(of: "--right-click-self-test") {
+    // 隐藏入口：进程内合成事件验证右键 / Control+左键的菜单路由，只在独立测试实例里跑。
+    // 不移动光标、不注入系统事件、不弹真实菜单，也不读写用户偏好。
+    MainActor.assumeIsolated {
+        exit(RightClickSelfTest.run(arguments: Array(launchArguments.dropFirst(index + 1))) ? EXIT_SUCCESS : EXIT_FAILURE)
+    }
+} else if launchArguments.contains("--self-test") {
     MainActor.assumeIsolated {
         exit(SelfTest.run() ? EXIT_SUCCESS : EXIT_FAILURE)
     }

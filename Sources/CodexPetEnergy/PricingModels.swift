@@ -345,4 +345,11 @@ struct PricingSnapshot: Equatable {
     let sourceLine: String
 
     var greenQuotes: [PricingQuote] { quotes.filter { $0.light == .green } }
+
+    /// DeepSeek Flash 的分时状态，Mini 优惠行据此显示谷时 / 峰时与倒计时。
+    /// 只认这一条，不取 `nextTransition` 全局最早值——其他渠道的折扣开始
+    /// 与 DeepSeek 峰谷切换不是同一件事。
+    var deepSeekQuote: PricingQuote? {
+        quotes.first { $0.id == PricingEngine.flashID }
+    }
 }

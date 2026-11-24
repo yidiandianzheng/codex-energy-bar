@@ -29,7 +29,11 @@ enum EnergyTypography {
         static let metric = Font.system(size: 28, weight: .bold, design: .rounded).monospacedDigit()
         static let heroMetric = Font.system(size: 36, weight: .bold, design: .rounded).monospacedDigit()
         static let unit = Font.system(size: 20, design: .rounded)
-        static let tab = Font.system(size: 12)
+        /// 一级页签：七个页签共用一行，420 pt 面板里每格实测预算 51.7 pt。
+        /// 12 pt 时最长的「省钱灯 + 图标」要 58 pt（半粗 59 pt），必定截断；
+        /// 11 pt 配 3 pt 图标间距实测最长 50 pt，留 1.7 pt 余量。缩放由整块面板统一做，
+        /// 这里不靠 minimumScaleFactor 静默缩字。
+        static let tab = Font.system(size: 11)
         static let selectedTab = section
     }
 
@@ -37,6 +41,8 @@ enum EnergyTypography {
         static let tiny = Font.system(size: 7, weight: .semibold)
         static let small = Font.system(size: 8)
         static let compact = Font.system(size: 9, weight: .medium)
+        /// 侧边条每行行首的账户图标。
+        static let rail = Font.system(size: 14)
         static let standard = Font.system(size: 12, weight: .medium)
         static let section = Font.system(size: 17)
         static let metric = Font.system(size: 22)

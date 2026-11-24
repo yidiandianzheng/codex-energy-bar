@@ -8,12 +8,15 @@ struct AccountOverviewPanel: View {
     let lastUpdated: Date?
     let refreshError: String?
     let isLoading: Bool
+    let videoCompute: VideoComputeSnapshot
+    let isVideoLoading: Bool
     let select: (String) -> Void
     @State private var explainsData = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                VideoComputeCard(snapshot: videoCompute, isLoading: isVideoLoading)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(advice.headline).font(EnergyTypography.Detail.section)
                     Text(advice.detail).font(EnergyTypography.Detail.body).foregroundStyle(.secondary)
@@ -37,7 +40,7 @@ struct AccountOverviewPanel: View {
                     }
                 }
                 DisclosureGroup("数据说明", isExpanded: $explainsData) {
-                    Text("Codex 为本机今日 Token；DeepSeek 为本机今日余额减少；Gemini 为当前 5 小时窗口已用百分比；豆包为本窗口已用百分比；WorkBuddy、千问办公、Qoder CN 与 Trae CN 为本机今日观测值，身份或基线未确认时显示未知。各项独立计量，缺少样本显示 —。旧数据保留上次读数，不参与推荐。")
+                    Text("Codex 为本机今日 Token；DeepSeek 为本机今日余额减少；Gemini 为当前 5 小时窗口已用百分比；豆包为本窗口已用百分比；WorkBuddy、千问办公、Qoder CN 与 Trae CN 为本机今日观测值，身份或基线未确认时显示未知。各项独立计量，缺少样本显示 —。旧数据保留上次读数，不参与推荐。视频算力为 LibTV 官方 5 秒样本试算折算与小云雀官方只读积分 / 价目，独立于上述账户，不参与推荐或换号。")
                         .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary).padding(.top, 5)
                 }.font(EnergyTypography.Detail.caption)
             }.padding(.horizontal, EnergyVisualStyle.panelInset).padding(.bottom, 18)

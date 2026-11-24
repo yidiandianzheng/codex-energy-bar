@@ -32,6 +32,13 @@ jobs:
           ./scripts/test-balance.sh
           ./scripts/test-reliability.sh
           ./scripts/test-project-usage.sh
+          ./scripts/test-usage-insights.sh
+          ./scripts/test-quota-semantics.sh
+
+      - name: Read-only transport end-to-end tests
+        run: |
+          ./scripts/test-api.sh
+          ./scripts/test-mcp.sh
 
       - name: UI style and rendered layout checks
         run: |

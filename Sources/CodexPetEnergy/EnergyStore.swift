@@ -9,6 +9,8 @@ final class EnergyStore: ObservableObject {
     @Published private(set) var projects: [ProjectUsageReading] = []
     @Published private(set) var hasLoadedProjects = false
     @Published private(set) var mode: EnergyPanelMode = .compact
+    /// Mini 的形态：横条或贴边竖条。语义仍是 compact，不是新的页面模式。
+    @Published private(set) var panelForm: CompactPanelForm
     /// Account shown on the 账户 page; the 总览 table switches it before jumping in.
     @Published private(set) var selectedAccountID: String
     @Published private(set) var lastQuotaUpdate: Date?
@@ -23,6 +25,26 @@ final class EnergyStore: ObservableObject {
     @Published private(set) var balanceRefreshError: String?
     @Published private(set) var lastBalanceUpdate: Date?
     @Published private(set) var hasLoadedBalances = false
+
+    /// 视频算力：独立于编程账户的只读快照（LibTV 积分 / 官方试算分钟数、小云雀官方积分 / 价目）。
+    /// 不进入 BalanceProvider.allCases、balanceAdvice 或 Mini 紧凑栏。
+    @Published private(set) var videoCompute = VideoComputeSnapshot.loading
+    @Published private(set) var isRefreshingVideoCompute = false
+
+    func beginVideoComputeRefresh() { isRefreshingVideoCompute = true }
+
+    func applyVideoCompute(_ snapshot: VideoComputeSnapshot) {
+        videoCompute = snapshot
+        isRefreshingVideoCompute = false
+    }
+
+    /// 侧边条（rail）的视频平台行。只读同一份 `videoCompute` 快照，不另发请求；
+    /// 与 `compactBalanceReadings` 完全独立：不受自动隐藏、排序、建议影响，也不进账户菜单。
+    /// 窗口高度与内容必须用同一个来源，所以控制器和视图都读这里。
+    var railVideoReadings: [VideoPlatformReading] { videoCompute.railReadings }
+
+    /// rail 视频区的行数（不含标题行）；快照为空时是 loading 占位的 2 行。
+    var railVideoRows: Int { railVideoReadings.count }
 
     /// 今日用量（本机差值累计，见 DailyUsage.swift）。
     @Published private(set) var todayUsage = TodayUsageSnapshot.empty
@@ -43,6 +65,12 @@ final class EnergyStore: ObservableObject {
     @Published private(set) var autoHideInactiveAccounts: Bool
     /// Account ids removed from the compact bar by the current policy.
     @Published private(set) var hiddenBalanceIDs: Set<String> = []
+    /// 自己写入偏好时置 true：`UserDefaults.didChangeNotification` 会把这次写入
+    /// 再送回来一次，这个守卫让「我改的」和「外面改的」两条路径不互相打转。
+    private var isApplyingAutoHidePreference = false
+    /// 磁盘偏好被外部改写（`defaults write`、自动化脚本、另一份 App 副本、用户
+    /// 在另一个会话里点菜单）时的同步来源。
+    private var autoHideDefaultsObserver: NSObjectProtocol?
 
     /// AI 24小时待命：保持电脑运行，熄屏模式允许显示器休眠；锁屏由系统决定。
     @Published private(set) var nightWatchMode: NightWatchMode = .dark
@@ -86,6 +114,17 @@ final class EnergyStore: ObservableObject {
     /// Whether the compact bar keeps the cost-light row. Missing preference means on.
     @Published private(set) var showsPricingRow: Bool
     static let pricingRowDefaultsKey = "energy-pricing-row-enabled"
+    /// 用量趋势与额度预测：读数序列与每日归档都在本机，失败读数不进样本。
+    @Published private(set) var insights = UsageInsightsSnapshot.empty
+    private let insightsController: UsageInsightsController
+    /// 「系统」页：只在页面真的在屏上时按 2 秒节奏采样，离开时保留最后一份快照。
+    /// 采样器只读内核计数，不落盘、不联网；自检与快照模式（`startsTimers == false`）绝不启动。
+    @Published private(set) var systemSnapshot: SystemMetricsSnapshot?
+    @Published private(set) var systemError: String?
+    @Published private(set) var isSystemSampling = false
+    private let systemSampler = SystemMetricsSampler()
+    /// 面板当前是否在屏（隐藏 / 收起时为 false）；与「停在系统页」两个条件都成立才采样。
+    private var isSystemPageVisible = true
     private var countdownVisibilityTimer: AnyCancellable?
     func beginRadarRefresh() { isRefreshingRadar = true }
     func applyRadar(_ snapshot: ResetRadarSnapshot) {
@@ -167,6 +206,46 @@ final class EnergyStore: ObservableObject {
         newsError = newsSnapshot == nil ? "资讯暂不可用，请稍后重试" : "网络波动，显示上次资讯"
     }
 
+    // MARK: 系统指标（System）
+
+    /// 手动刷新与「进入系统页」共用这一个入口：采样器已在跑就什么都不做，
+    /// 2 秒节奏自然会给出下一份读数；停着才按当前可见性拉起。
+    func refreshSystemMetrics() {
+        syncSystemSampling()
+    }
+
+    /// 面板在屏 / 收起、应用被隐藏 / 恢复时由控制器调用：这是「页面可见」的另一半条件。
+    func setSystemPageVisible(_ visible: Bool) {
+        guard isSystemPageVisible != visible else { return }
+        isSystemPageVisible = visible
+        syncSystemSampling()
+    }
+
+    /// 采样器 → 存储。离开系统页后到达的迟到读数直接丢弃，界面继续显示上一份快照。
+    func applySystemSnapshot(_ snapshot: SystemMetricsSnapshot) {
+        if startsTimers, mode != .system || !isSystemPageVisible { return }
+        systemSnapshot = snapshot
+        // 只有整页一个数都拿不到才算错误；单项缺值由快照自带的短句说明。
+        let nothingReadable = snapshot.cpu.usedPercent == nil && snapshot.memory.usedBytes == nil
+            && snapshot.disk.usedBytes == nil && snapshot.network.downBytesPerSecond == nil
+            && snapshot.network.upBytesPerSecond == nil && snapshot.processEnergy.totalWatts == nil
+        systemError = nothingReadable ? "本机系统读数暂不可用，其余账户与页面不受影响" : nil
+    }
+
+    /// 退出应用：停表并清掉基线，不给下一次启动留脏数据。
+    func shutdownSystemMonitoring() {
+        isSystemSampling = false
+        systemSampler.shutdown()
+    }
+
+    /// 「停在系统页」与「面板在屏」两个条件同时成立才采样；自检与快照一律不启动。
+    private func syncSystemSampling() {
+        let shouldSample = startsTimers && mode == .system && isSystemPageVisible
+        guard shouldSample != isSystemSampling else { return }
+        isSystemSampling = shouldSample
+        if shouldSample { systemSampler.start() } else { systemSampler.stop() }
+    }
+
     var currentPageIsRefreshing: Bool {
         switch mode {
         case .radar: isRefreshingRadar
@@ -176,6 +255,9 @@ final class EnergyStore: ObservableObject {
         case .balance, .compact: isRefreshingBalances || isRefreshing
         case .quota: selectedAccountID == BalanceReading.codexID ? isRefreshing : refreshingBalanceIDs.contains(selectedAccountID)
         case .pricing: false
+        case .trends: false
+        // 采样器在页面期间一直在跑，只有等第一份读数时才算「刷新中」。
+        case .system: isSystemSampling && systemSnapshot == nil
         }
     }
     var currentPageLastUpdated: Date? {
@@ -187,6 +269,8 @@ final class EnergyStore: ObservableObject {
         case .quota: allBalanceReadings.first { $0.id == selectedAccountID }?.updatedAt
         case .balance, .compact: allBalanceReadings.compactMap(\.updatedAt).min()
         case .pricing: pricingSnapshot.checkedAt
+        case .trends: insights.generatedAt == .distantPast ? nil : insights.generatedAt
+        case .system: systemSnapshot?.sampledAt
         }
     }
     var currentPageError: String? {
@@ -199,7 +283,8 @@ final class EnergyStore: ObservableObject {
         case .balance, .compact:
             let count = allBalanceReadings.filter { if case .stale = $0.state { return true }; if case .failed = $0.state { return true }; return false }.count
             return count == 0 ? nil : "\(count) 个来源需要处理，详情见对应账户"
-        case .pricing: return nil
+        case .pricing, .trends: return nil
+        case .system: return systemError
         }
     }
     var refreshRequest: EnergyRefreshRequest { EnergyRefreshRequest.forPage(mode, accountID: selectedAccountID) }
@@ -229,6 +314,36 @@ final class EnergyStore: ObservableObject {
         hasLoadedBalances = true
         updateHiddenBalances()
         recordDailyUsage(reading)
+        refreshInsights()
+    }
+
+    /// 竞品口径：把瞬时读数变成可预测的时间序列，并按本地日归档当日 Token。
+    /// 只在余额/项目刷新与 15 秒时钟 tick 时调用；归档写盘内部再按 5 分钟节流。
+    private func refreshInsights() {
+        let now = startsTimers ? Date() : clockNow
+        let totals = hasLoadedProjects ? projectSummary.allProjectTotals : nil
+        let next = insightsController.record(readings: allBalanceReadings, projectTotals: totals, now: now)
+        if insights != next { insights = next }
+    }
+
+    /// 导出本机归档到 Application Support，返回写出的文件路径。
+    /// 导出内容是纯聚合数据：不含凭据、会话正文、项目绝对路径。
+    @discardableResult
+    func exportInsights(_ format: String) -> String? {
+        guard startsTimers else { return nil }
+        let isCSV = format == "csv"
+        let payload: Data? = isCSV
+            ? insightsController.exportCSV().data(using: .utf8)
+            : insightsController.exportJSON()
+        guard let payload else { return nil }
+        let directory = UsageHistoryStore.defaultDirectory()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let url = directory.appendingPathComponent(isCSV ? "usage-export.csv" : "usage-export.json")
+            try payload.write(to: url, options: .atomic)
+            return url.path
+        } catch { return nil }
     }
 
     /// 用本机相邻两次读数累计今日用量；跨天清零。服务端没有自然日用量，
@@ -260,6 +375,9 @@ final class EnergyStore: ObservableObject {
     /// Time changes invalidate stale data and daily totals even when every source fails.
     func tick(now: Date) {
         let crossedDay = DailyUsageStore.dayKey(clockNow) != DailyUsageStore.dayKey(now)
+        // 15 秒一次的低成本兜底：`UserDefaults.didChangeNotification` 对跨进程写入
+        // 并不保证送达（cfprefsd 只保证值会重新读），这里保证内存最终一定追上磁盘。
+        syncAutoHideFromDefaults()
         clockNow = now
         if isNightWatchActive { nightWatch.checkBattery(now: now) }
         updateNightWatchNotice()
@@ -272,6 +390,7 @@ final class EnergyStore: ObservableObject {
         }
         publishTodayUsage()
         updateCountdownVisibility(now: now)
+        refreshInsights()
     }
 
     /// Called by `ClientRunningMonitor` on the main queue whenever 豆包、
@@ -290,10 +409,44 @@ final class EnergyStore: ObservableObject {
     }
 
     func setAutoHideInactiveAccounts(_ enabled: Bool) {
-        guard autoHideInactiveAccounts != enabled else { return }
+        guard autoHideInactiveAccounts != enabled else {
+            // 内存值已经对了：仍然写一次盘，保证「内存 = 磁盘」在不一致时被修回来。
+            if AccountVisibilityPreference.load(defaults: defaults) != enabled {
+                isApplyingAutoHidePreference = true
+                AccountVisibilityPreference.save(enabled, defaults: defaults)
+                isApplyingAutoHidePreference = false
+            }
+            return
+        }
+        // 先落盘再改内存：`--cli status` 报的是内存值，磁盘是唯一可信来源，
+        // 两边任何一刻分叉都会被下一条读取路径（status / tick / 通知）纠正。
+        isApplyingAutoHidePreference = true
+        AccountVisibilityPreference.save(enabled, defaults: defaults)
+        isApplyingAutoHidePreference = false
         autoHideInactiveAccounts = enabled
-        defaults.set(enabled, forKey: AccountVisibility.autoHideDefaultsKey)
         updateHiddenBalances()
+    }
+
+    /// 把磁盘上的自动隐藏偏好同步进内存，并重算 Mini 条的隐藏集合。
+    ///
+    /// 为什么启动读一次不够：这个键可以被外部改写（`defaults write
+    /// com.local.codex-pet-energy energy-auto-hide-inactive-accounts 1`、自动化
+    /// 脚本、另一份 App 副本、`energyctl` 命令），而 `--cli status` 报告的是**内存**
+    /// 值。1.5.19 现场就出现过内存 `false` / 磁盘 `1` 的分叉，于是用户看到的竖条
+    /// 和 CLI 报的策略对不上。这里给三条路径共用同一个入口：
+    /// ① `UserDefaults.didChangeNotification`（进程内 / 同机改写都会来）；
+    /// ② 15 秒时钟 `tick`（通知在跨进程写入时并不保证送达，兜底轮询）；
+    /// ③ CLI / HTTP / MCP 只读入口在构造响应前（保证「读到的就是磁盘上的」）。
+    ///
+    /// - Returns: 是否真的改了内存状态（供自检断言）。
+    @discardableResult
+    func syncAutoHideFromDefaults() -> Bool {
+        guard !isApplyingAutoHidePreference else { return false }
+        let persisted = AccountVisibilityPreference.load(defaults: defaults)
+        guard autoHideInactiveAccounts != persisted else { return false }
+        autoHideInactiveAccounts = persisted
+        updateHiddenBalances()
+        return true
     }
 
     /// Mini 条的防误触入口：第一次只进入确认态，3 秒内再点才切换。
@@ -525,6 +678,7 @@ final class EnergyStore: ObservableObject {
         isRefreshingProjects = false
         projectRefreshError = nil
         publishTodayUsage()
+        refreshInsights()
     }
 
     func setMode(_ mode: EnergyPanelMode) {
@@ -533,6 +687,8 @@ final class EnergyStore: ObservableObject {
             defaults.set(mode.rawValue, forKey: Self.lastIntelModeDefaultsKey)
         }
         if self.mode != mode { self.mode = mode }
+        // 进出系统页即启停采样；离开时保留最后一份快照，回来先看到旧读数再被刷新。
+        syncSystemSampling()
     }
 
     /// 一级页签切换；「情报」恢复上次停留的子页（雷达 / 榜单 / 资讯）。
@@ -540,6 +696,13 @@ final class EnergyStore: ObservableObject {
         setMode(tab == .intel ? lastIntelMode : tab.defaultMode)
     }
     func setCompactMode() { setMode(.compact) }
+
+    /// 切换 Mini 形态；窗口尺寸与位置由控制器随后重算，这里只负责状态与持久化。
+    func setPanelForm(_ form: CompactPanelForm) {
+        guard panelForm != form else { return }
+        panelForm = form
+        form.save(defaults: defaults)
+    }
 
     /// Switch the 账户 page to another account; remembered across launches so
     /// reopening the page keeps the account the user last looked at.
@@ -601,11 +764,11 @@ final class EnergyStore: ObservableObject {
     /// computed from what is actually visible there so it never recommends an
     /// account the user cannot see on the bar.
     var compactAdvice: UsageAdvice {
-        AIUsageAdvisor.advise(readings: compactBalanceReadings, now: clockNow)
+        AIUsageAdvisor.advise(readings: compactBalanceReadings, now: clockNow, insights: insights)
     }
 
     var balanceAdvice: UsageAdvice {
-        AIUsageAdvisor.advise(readings: allBalanceReadings, now: clockNow)
+        AIUsageAdvisor.advise(readings: allBalanceReadings, now: clockNow, insights: insights)
     }
 
     init(defaults: UserDefaults = .standard, now: Date = .now, startsTimers: Bool = true,
@@ -614,6 +777,8 @@ final class EnergyStore: ObservableObject {
         self.defaults = defaults
         self.grokResetTracker = GrokResetTracker(defaults: defaults)
         self.startsTimers = startsTimers
+        // 自检 / 快照只构造状态，不写用户数据目录（沿用临时的 UserDefaults suite）。
+        self.insightsController = UsageInsightsController(persists: startsTimers)
         self.nightWatch = nightWatch ?? NightWatchController()
         // 自检 / 快照只构造状态，不发声、不弹休息卡片。
         self.workSession = workSession ?? WorkSessionController(
@@ -621,6 +786,7 @@ final class EnergyStore: ObservableObject {
             playsSound: startsTimers, showsBreakCard: startsTimers
         )
         self.showsFocusRow = defaults.object(forKey: WorkSessionPersistence.rowVisibleKey) as? Bool ?? true
+        self.panelForm = CompactPanelForm.load(defaults: defaults)
         self.clockNow = now
         self.dailyUsageLedger = DailyUsageStore.load(defaults: defaults)
         let selected = defaults.string(forKey: Self.selectedAccountDefaultsKey) ?? BalanceReading.codexID
@@ -641,8 +807,20 @@ final class EnergyStore: ObservableObject {
         loadLeaderboardCache()
         loadNewsCache()
         updateHiddenBalances()
+        // 启动读一次不够：磁盘上的自动隐藏偏好可以被外部进程改写，
+        // 这里订阅 didChange，把每次变化（无论来自哪里）同步进内存。
+        autoHideDefaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: defaults, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.syncAutoHideFromDefaults() }
+        }
         rollDailyUsageIfNeeded(now: now)
         publishTodayUsage()
+        // 采样回调来自工具级后台队列，这里统一换回主线程再写 @Published 状态。
+        // 放在所有存储属性之后：EnergyStore 构造完才可能接住快照。
+        systemSampler.onSnapshot = { [weak self] snapshot in
+            Task { @MainActor in self?.applySystemSnapshot(snapshot) }
+        }
         if startsTimers {
             clockTimer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
                 .sink { [weak self] date in self?.tick(now: date) }
@@ -655,6 +833,13 @@ final class EnergyStore: ObservableObject {
         case .page(let mode): cancelNightWatchConfirmation(); setMode(mode)
         case .nightWatch: requestNightWatchToggle()
         case .focus: toggleFocus()
+        }
+    }
+
+    deinit {
+        // 块式通知观察者必须显式摘掉，否则 store 释放后仍会被回调。
+        if let observer = autoHideDefaultsObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 

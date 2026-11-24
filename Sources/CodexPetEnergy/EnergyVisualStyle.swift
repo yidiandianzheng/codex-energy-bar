@@ -17,6 +17,10 @@ enum EnergyVisualStyle {
     static let computeAccent = Color.primary
     static let modelAccent = computeAccent
     static let warningAccent = Color.primary
+    /// 竖条低余额专用告警色：单色主题下 `warningAccent` 等于 `primary`，
+    /// 无法让 <30% 的读数显眼，所以竖条单独用系统红。只作用于竖条，
+    /// 横条和展开页的既有告警色保持原样。
+    static let railLowBalanceAccent = Color(nsColor: .systemRed)
     static let panelBackground = Color(nsColor: .windowBackgroundColor)
     static let cardFill = Color(nsColor: .controlBackgroundColor).opacity(0.82)
     static let subtleFill = Color.primary.opacity(0.035)
@@ -36,6 +40,11 @@ enum EnergyVisualStyle {
     /// Activity / limited-time price. Kept separate from the cost light so a
     /// normal price never looks like a saving.
     static let pricingDeal = Color(nsColor: .systemOrange)
+    /// 视频算力的到期 / 更新倒计时：这两个数字是「时间点」而不是「余量」，
+    /// 单色分级分不出紧迫程度，所以和省钱灯一样作为例外用颜色，并且永远与文案同行。
+    /// 24 小时内（含已过期）用红，更远用橙。
+    static let expiryUrgent = Color(nsColor: .systemRed)
+    static let expiryApproaching = Color(nsColor: .systemOrange)
 
     static let quickAnimation = Animation.easeOut(duration: 0.14)
     static let contentAnimation = Animation.easeInOut(duration: 0.20)

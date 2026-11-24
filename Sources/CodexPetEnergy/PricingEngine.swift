@@ -45,6 +45,17 @@ enum PricingFormatting {
         return hours == 0 ? "\(days) 天" : "\(days) 天 \(hours) 小时"
     }
 
+    /// Mini 行用的秒级倒计时：固定宽度 `HH:MM:SS`，小时跨天累计不封顶
+    /// （例如周日到周一 09:00 显示 `16:40:58`）。目标已过一律归零，等待
+    /// `EnergyStore.tick` 重算 snapshot 给出下一个切换点。
+    static func preciseCountdownText(until date: Date, now: Date) -> String {
+        let seconds = max(0, Int(date.timeIntervalSince(now).rounded()))
+        let hours = seconds / 3_600
+        let minutes = (seconds % 3_600) / 60
+        let remainder = seconds % 60
+        return String(format: "%02d:%02d:%02d", hours, minutes, remainder)
+    }
+
     static func relativeMoment(_ date: Date, now: Date, timeZone: TimeZone = shanghai) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone

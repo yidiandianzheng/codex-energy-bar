@@ -19,6 +19,11 @@ enum SelfTest {
         NightWatchSelfTest.check(into: &failures)
         WorkSessionSelfTest.check(into: &failures)
         NewsSelfTest.check(into: &failures)
+        UsageInsightsSelfTest.check(into: &failures)
+        InsightsControllerSelfTest.check(into: &failures)
+        ReadOnlyTransportSelfTest.check(into: &failures)
+        SystemMetricsSelfTest.check(into: &failures)
+        PanelMenuRoutingSelfTest.check(into: &failures)
 
         check(EnergyLogic.remainingPercent(fromUsedPercent: 0) == 100, "0% used should leave 100%", into: &failures)
         check(EnergyLogic.remainingPercent(fromUsedPercent: 66) == 34, "66% used should leave 34%", into: &failures)
@@ -266,16 +271,100 @@ enum SelfTest {
         check(TokenFormatting.exact(27_000_000) == "27,000,000", "exact token counts should preserve grouping", into: &failures)
         check(TokenFormatting.compact(27_000_000) == "2700万", "large token numbers should use Chinese units", into: &failures)
         checkPanelGeometry(into: &failures)
+        checkSystemPage(into: &failures)
+        checkAutoHidePreference(into: &failures)
+        checkRailAlertOrdering(into: &failures)
         checkVersionInfo(into: &failures)
 
         checkProjectUsage(into: &failures)
 
         if failures.isEmpty {
-            print("Self-test passed: quota parsing, balance parsing, colors, independent resets, sparse updates, panel geometry, version info, mode behavior, project usage")
+            print("Self-test passed: quota parsing, balance parsing, colors, independent resets, sparse updates, panel geometry, version info, mode behavior, project usage, quota semantics, read-only transports, system metrics, auto-hide preference sync, rail alert ordering")
             return true
         }
         failures.forEach { print("Self-test failed: \($0)") }
         return false
+    }
+
+    /// P0-1：自动隐藏偏好的唯一可信来源是 `UserDefaults`。
+    ///
+    /// 现场故障是内存 `false` / 磁盘 `1`：`--cli status` 报的是内存值，用户看到的
+    /// 却是另一回事。这里锁住「外部改写 → 内存追上」这条路径，控制器在构造
+    /// status/menu 之前调用的就是同一个方法。
+    @MainActor
+    private static func checkAutoHidePreference(into failures: inout [String]) {
+        let name = "compute-ring.selftest.autohide." + UUID().uuidString
+        suites.append(name)
+        guard let defaults = UserDefaults(suiteName: name) else {
+            failures.append("auto-hide self-test suite could not be created")
+            return
+        }
+        let store = EnergyStore(defaults: defaults, now: .now, startsTimers: false,
+                                nightWatch: NightWatchController())
+        check(store.autoHideInactiveAccounts, "auto-hide defaults to on when the key is absent", into: &failures)
+
+        // 外部进程改写磁盘（`defaults write`、自动化脚本、另一份副本）：内存必须追上。
+        AccountVisibilityPreference.save(false, defaults: defaults)
+        check(store.syncAutoHideFromDefaults(), "an external write must be picked up", into: &failures)
+        check(!store.autoHideInactiveAccounts,
+              "the in-memory policy must equal the persisted preference", into: &failures)
+        AccountVisibilityPreference.save(true, defaults: defaults)
+        check(store.syncAutoHideFromDefaults() && store.autoHideInactiveAccounts,
+              "flipping the key back must flip memory back", into: &failures)
+        check(!store.syncAutoHideFromDefaults(), "syncing an unchanged preference is a no-op", into: &failures)
+
+        // 自己改（菜单项）：磁盘与内存同时更新，且不会因为自己写的通知再绕一圈。
+        store.setAutoHideInactiveAccounts(false)
+        check(!AccountVisibilityPreference.load(defaults: defaults) && !store.autoHideInactiveAccounts,
+              "the menu toggle writes through to disk", into: &failures)
+        store.setAutoHideInactiveAccounts(false)
+        check(!AccountVisibilityPreference.load(defaults: defaults),
+              "setting the same value twice keeps disk and memory together", into: &failures)
+
+        // 关掉自动隐藏后一个账户都不该被隐藏（策略重算跟着内存值走）。
+        check(store.hiddenBalanceIDs.isEmpty, "turning auto-hide off clears the hidden set", into: &failures)
+        store.setAutoHideInactiveAccounts(true)
+        check(AccountVisibilityPreference.load(defaults: defaults), "turning auto-hide on persists true", into: &failures)
+        UserDefaults.standard.removePersistentDomain(forName: name)
+    }
+
+    /// P0-2：失败 / 未配置不是低余额告警，既不该标红也不该置顶。
+    private static func checkRailAlertOrdering(into failures: inout [String]) {
+        func reading(_ id: String, percent: Int?, state: BalanceState) -> BalanceReading {
+            BalanceReading(id: id, title: id, systemImage: "circle",
+                           valueText: percent.map(String.init) ?? "1,200",
+                           unitPrefix: nil, unitSuffix: percent == nil ? " 积分" : "%",
+                           caption: nil, detail: nil, percent: percent, windows: [], state: state,
+                           sourceURL: nil, updatedAt: .now)
+        }
+        let failed = reading("failed", percent: nil, state: .failed("演示：读取失败"))
+        let unconfigured = reading("unconfigured", percent: nil, state: .unconfigured("演示：未配置"))
+        let codex = reading("codex", percent: 5, state: .ok)
+        let healthy = reading("healthy", percent: 80, state: .ok)
+        var noisy: [BalanceReading] = []
+        for (index, id) in ["deepseek", "doubao", "workbuddy", "workbuddyintl", "dumate", "qwenwork", "zcode"].enumerated() {
+            noisy.append(reading(id, percent: nil, state: index.isMultiple(of: 2) ? .unconfigured("演示") : .failed("演示")))
+        }
+        noisy.append(codex)
+        noisy.append(healthy)
+
+        check(!EnergyPanelLayout.railEmphasizesLowBalance(failed), "a failed read is not a low-balance alert", into: &failures)
+        check(!EnergyPanelLayout.railEmphasizesLowBalance(unconfigured),
+              "an unconfigured account is not a low-balance alert", into: &failures)
+        check(EnergyPanelLayout.railEmphasizesLowBalance(codex), "5% is a real low-balance alert", into: &failures)
+        check(!EnergyPanelLayout.railEmphasizesLowBalance(reading("thirty", percent: 30, state: .ok)),
+              "30% is not below the threshold", into: &failures)
+        check(EnergyPanelLayout.railShowsProblemState(failed) && EnergyPanelLayout.railShowsProblemState(unconfigured),
+              "failed / unconfigured form the neutral problem group", into: &failures)
+
+        let ordered = EnergyPanelLayout.railOrderedReadings(noisy).map(\.id)
+        check(ordered.first == "codex",
+              "the real 5% alert is the first rail row, not the eighth: \(ordered)", into: &failures)
+        check(ordered == ["codex", "deepseek", "doubao", "workbuddy", "workbuddyintl",
+                          "dumate", "qwenwork", "zcode", "healthy"],
+              "alerts lead, failed / unconfigured keep a fixed group, readable rows follow: \(ordered)", into: &failures)
+        check(noisy.map(\.id).count == ordered.count && Set(noisy.map(\.id)) == Set(ordered),
+              "ordering never drops or duplicates a row", into: &failures)
     }
 
     private static func sparseResultForTest(_ window: RateLimitWindow) -> RateLimitReadResult {
@@ -288,6 +377,65 @@ enum SelfTest {
         check(clamped.minX == 460 && clamped.minY == 100, "panel frame should remain inside the visible screen", into: &failures)
         let oversized = PanelFrameLayout.clamped(CGRect(x: 0, y: 0, width: 800, height: 500), to: visible)
         check(oversized.minX == visible.minX && oversized.minY == visible.minY, "oversized panel should keep a reachable origin", into: &failures)
+    }
+
+    /// 「系统」页的接线：模式与页签映射、刷新语义、窗口尺寸，
+    /// 以及自检（`startsTimers == false`）绝不启动真实采样、离开页面保留上次读数。
+    private static func checkSystemPage(into failures: inout [String]) {
+        check(EnergyPanelMode.system.rawValue == "system", "system mode should keep its raw value", into: &failures)
+        check(EnergyPanelMode.system.title == "系统" && EnergyPanelMode.system.systemImage == "cpu",
+              "system mode should keep its label and symbol", into: &failures)
+        check(!EnergyPanelMode.intelModes.contains(.system), "system page is not an intel sub-page", into: &failures)
+        check(DashboardTab.tab(for: .system) == .system, "system mode maps to its own dashboard tab", into: &failures)
+        check(DashboardTab.system.defaultMode == .system, "system tab opens the system page", into: &failures)
+        check(DashboardTab.allCases.count == 7, "dashboard keeps seven tabs", into: &failures)
+        check(DashboardTab.allCases.firstIndex(of: .system) == 4, "system tab sits between trends and pricing", into: &failures)
+
+        let request = EnergyRefreshRequest.forPage(.system, accountID: "codex")
+        check(request == EnergyRefreshRequest(system: true), "system page should request local metrics only", into: &failures)
+        check(request.isSystemOnly, "system-only request should skip the video refresh", into: &failures)
+        check(!EnergyRefreshRequest.forPage(.balance, accountID: "codex").isSystemOnly,
+              "other pages keep the video refresh on top refresh", into: &failures)
+        check(EnergyPanelLayout.size(for: .system, compactSize: .default) == EnergyPanelLayout.expandedSize,
+              "system page should keep the shared dashboard size", into: &failures)
+
+        let store = makeStore()
+        check(store.systemSnapshot == nil && store.systemError == nil && !store.isSystemSampling,
+              "system page state should start empty", into: &failures)
+        store.setMode(.system)
+        check(store.mode == .system, "setMode should open the system page", into: &failures)
+        check(!store.isSystemSampling, "self-test store must never start real system sampling", into: &failures)
+        store.setSystemPageVisible(true)
+        check(!store.isSystemSampling, "visible system page still keeps the self-test store idle", into: &failures)
+
+        let snapshot = systemFixtureSample(now: .now)
+        store.applySystemSnapshot(snapshot)
+        check(store.systemSnapshot == snapshot, "system snapshot should be published", into: &failures)
+        check(store.systemError == nil, "a complete snapshot should not raise an error", into: &failures)
+        check(store.currentPageLastUpdated == snapshot.sampledAt, "system page reports its own sample time", into: &failures)
+        check(!store.currentPageIsRefreshing, "a first reading ends the loading state", into: &failures)
+        store.setMode(.balance)
+        check(store.systemSnapshot == snapshot, "leaving the system page keeps the last reading", into: &failures)
+        check(!store.isSystemSampling, "leaving the system page stops sampling", into: &failures)
+        store.shutdownSystemMonitoring()
+        check(!store.isSystemSampling, "shutdown clears the sampling flag", into: &failures)
+    }
+
+    /// 自检用的合成读数：只用通用名称，不掺任何真实进程、路径或标识。
+    private static func systemFixtureSample(now: Date) -> SystemMetricsSnapshot {
+        SystemMetricsSnapshot(
+            sampledAt: now,
+            cpu: SystemCPUMetrics(usedPercent: 42, totalCoreCount: 10, activeCoreCount: 8, load1Minute: 3.5),
+            memory: SystemMemoryMetrics(usedBytes: 8_000_000_000, totalBytes: 16_000_000_000),
+            disk: SystemDiskMetrics(usedBytes: 300_000_000_000, totalBytes: 500_000_000_000),
+            network: SystemNetworkMetrics(downBytesPerSecond: 1_200_000, upBytesPerSecond: 80_000),
+            thermal: SystemThermalMetrics(level: .nominal, isLowPowerMode: false),
+            power: SystemPowerMetrics(hasBattery: true, chargePercent: 80, isCharging: false, isAvailable: true),
+            processEnergy: SystemProcessEnergyMetrics(totalWatts: 1.5, readableProcessCount: 200),
+            applications: [SystemApplicationMetrics(id: "示例应用", displayName: "示例应用", processCount: 3,
+                                                    cpuPercent: 12, memoryBytes: 400_000_000, watts: 0.4)],
+            note: nil
+        )
     }
 
     private static func check(_ condition: @autoclosure () -> Bool, _ message: String, into failures: inout [String]) {

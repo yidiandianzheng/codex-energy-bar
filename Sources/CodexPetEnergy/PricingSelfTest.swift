@@ -60,6 +60,28 @@ enum PricingSelfTest {
         } else {
             failures.append("pricing: Friday flash must expose a next transition")
         }
+
+        // Mini 行的秒级倒计时：固定 8 位，小时跨天累计，过期归零。
+        expect(PricingFormatting.preciseCountdownText(
+            until: now.addingTimeInterval(16 * 3_600 + 40 * 60 + 58), now: now) == "16:40:58",
+               "precise countdown renders HH:MM:SS")
+        expect(PricingFormatting.preciseCountdownText(
+            until: now.addingTimeInterval(40 * 3_600 + 12 * 60), now: now) == "40:12:00",
+               "precise countdown accumulates hours beyond one day")
+        expect(PricingFormatting.preciseCountdownText(until: now, now: now) == "00:00:00",
+               "precise countdown clamps at the transition moment")
+        expect(PricingFormatting.preciseCountdownText(until: now.addingTimeInterval(-5), now: now) == "00:00:00",
+               "expired transition never renders a negative countdown")
+
+        // 优惠行只认 DeepSeek Flash 的切换点，不取全局最早变价。
+        let miniSnapshot = PricingEngine.snapshot(at: now, catalog: catalog)
+        expect(miniSnapshot.deepSeekQuote?.id == PricingEngine.flashID,
+               "mini row reads DeepSeek Flash, not the earliest global transition")
+        expect(miniSnapshot.deepSeekQuote?.nextTransition?.date == date(2026, 10, 26, 9, 0),
+               "DeepSeek countdown targets Monday 09:00")
+        expect(miniSnapshot.deepSeekQuote?.kind == .offPeak,
+               "Friday evening is off-peak (谷时)")
+
         let fridayPeak = date(2026, 10, 23, 17, 0)
         if let transition = PricingEngine.quote(for: flash, at: fridayPeak, catalog: catalog).nextTransition {
             expect(transition.date == date(2026, 10, 23, 18, 0), "Friday 17:00 waits only until 18:00")

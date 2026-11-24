@@ -4,6 +4,8 @@ struct CompactCountdownButton: View {
     let snapshot: ResetRadarSnapshot?
     /// 状态条形态：由 `EnergyPanelLayout.statusStripPresentation(for:)` 按实际项数决定。
     var presentation: EnergyPanelLayout.StatusStripItemStyle = .full
+    /// 竖条状态行空间更紧：时间必须优先完整显示，宁可缩小也不能截成「09…」。
+    var reservesTimeFirst = false
     let action: () -> Void
     @State private var hovered = false
 
@@ -38,7 +40,9 @@ struct CompactCountdownButton: View {
                 Text(value(now: now))
                     .font(EnergyTypography.Mini.signal)
                     .foregroundStyle(.primary)
-                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
+                    .monospacedDigit().lineLimit(1)
+                    .minimumScaleFactor(reservesTimeFirst ? 0.6 : 0.85)
+                    .layoutPriority(reservesTimeFirst ? 1 : 0)
                 Spacer(minLength: 0)
             }
         case .compact:
@@ -50,6 +54,8 @@ struct CompactCountdownButton: View {
                     .monospacedDigit()
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .minimumScaleFactor(reservesTimeFirst ? 0.6 : 1)
+                    .layoutPriority(reservesTimeFirst ? 1 : 0)
                 Spacer(minLength: 0)
             }
         case .icon:

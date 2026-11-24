@@ -1,17 +1,48 @@
 import CoreGraphics
+import Foundation
+
+/// Mini 的两种形态。语义上都属于 `compact`：形态只决定竖排还是横排，
+/// 不新增 `EnergyPanelMode`，页面切换、CLI 白名单和页签映射保持不变。
+enum CompactPanelForm: String, CaseIterable, Identifiable {
+    case bar
+    case rail
+
+    static let `default` = CompactPanelForm.bar
+    static let defaultsKey = "energy-panel-form"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .bar: "横条"
+        case .rail: "侧边条"
+        }
+    }
+
+    static func load(defaults: UserDefaults = .standard) -> CompactPanelForm {
+        guard let raw = defaults.string(forKey: defaultsKey), let form = CompactPanelForm(rawValue: raw) else {
+            return .default
+        }
+        return form
+    }
+
+    func save(defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
+}
 
 enum EnergyPanelLayout {
     /// Expanded dashboard. Every tab scrolls as a whole page, so this is the
     /// visible viewport rather than a content height: 540 pt keeps the account
     /// summary plus two or three project rows above the fold on the usage tab.
     static let expandedSize = CGSize(width: 420, height: 540)
-    /// Account cells sit in a three-column grid so the six visible accounts
-    /// (two rows) never squeeze their titles. 296 pt gives each column ~98 pt,
+    /// Account cells sit in a three-column grid so the twelve visible accounts
+    /// (four rows) never squeeze their titles. 296 pt gives each column ~98 pt,
     /// which still holds "1989.6" at the 17 pt headline without shrinking.
     static let compactWidth: CGFloat = 296
-    /// Mini 条最多展示 2 行 × 3 列；第 7 个账户起退出网格，只在总览里出现。
+    /// Mini 条最多展示 4 行 × 3 列；第 13 个账户起退出网格，只在总览里出现。
     static let compactAccountColumns = 3
-    static let compactMaxAccountRows = 2
+    static let compactMaxAccountRows = 4
     static let compactVisibleAccountLimit = compactAccountColumns * compactMaxAccountRows
     /// 旧的分行高度：专注 / 省钱灯 / 倒计时现在合并进状态条，
     /// 这三个常量仅保留给既有调用方与自检引用。
@@ -41,11 +72,135 @@ enum EnergyPanelLayout {
     /// 建议行 (20) + 状态条 (20) + 雷达行 (20) + 待命行 (32)。
     /// 状态条高度固定：三个可选行只改变内容，不再各自增加 20pt。
     static let compactFooterHeight: CGFloat = adviceRowHeight + statusStripRowHeight + radarRowHeight + nightWatchRowHeight
+
+    // MARK: 侧边条（rail）
+
+    /// 竖条宽度固定：名称 + 数值在 148 pt 内容宽里排得下。
+    static let railWidth: CGFloat = 168
+    static let railRowHeight: CGFloat = 26
+    static let railDragHeight: CGFloat = 9
+    static let railStatusHeight: CGFloat = 20
+    /// 优惠单独一行，固定 20pt；未开启时留空，窗口高度不随开关变化。
+    static let railPricingHeight: CGFloat = 20
+    static let railContentInset: CGFloat = 10
+    /// 数值列固定宽度：预算固定后名字宽度才稳定，不会"数值一长就把名字吃掉"。
+    /// 72 pt 是账户行显示完整积分后的实测下限（`qa/rail-full-number-2026-11-16/logs/measured-widths-account-rows.txt`）：
+    /// `Mini.value`（17 pt）下「1,729.7」66 pt、「96%」37 pt、「¥18.4」含前缀 48 pt，取 66 + 4 = 70 为下限；
+    /// `Mini.caption`（9.5 pt）下最长的名字是「WorkBuddy AI」66 pt、「WorkBuddy」54 pt、「Qoder CN」46 pt、「百度搭子」38 pt，
+    /// 名字预算 = 148 − 数值列 − 6，72 pt 时正好 70 pt = 66 + 4。再宽就吃掉名字余量，再窄装不下「1,729.7」。
+    /// 万量级积分（实测「12,345.6」77 pt，已超 72 pt）由 `minimumScaleFactor(0.85)` 兜底，只缩字号、不截断数字。
+    static let railValueWidth: CGFloat = 72
+    /// 拖到距屏幕左右边缘 24 pt 内即吸附贴边。
+    static let railSnapDistance: CGFloat = 24
+
+    // MARK: 侧边条的视频算力区
+
+    /// 「视频算力」标题行：只放图标 + 名称 + 右侧箭头，16 pt 足够，也不跟账户行抢字号。
+    static let railVideoHeaderHeight: CGFloat = 16
+    /// 平台行与账户行同高，整条竖条只有一种行高节奏。
+    static let railVideoRowHeight: CGFloat = 26
+    /// 视频行显示完整积分，数值列必须比账户行宽：账户行用 `railValueWidth` 72 pt
+    /// （积分最多四位整数 + 1 位小数），视频行可能是七位数，所以单独给这一列，
+    /// 账户行的名字与数值预算都不受影响。
+    /// 92 pt 是按 `EnergyTypography.Mini.value`（17 pt rounded semibold + `monospacedDigit`）
+    /// 用 `NSHostingView` 实测出来的（`qa/rail-full-number-2026-11-16/logs/measured-widths.txt`）：
+    /// 「6,330」50 pt、「33,974」/「35,048」61 pt、「1,729.7」66 pt、「1,234,567」88 pt，
+    /// 再留 4 pt 余量——88 pt 恰好等于七位带逗号的实测宽度，零余量会让任何一位多出来的数字直接触发缩小字号。
+    /// 剩下的名字预算 148 − 92 − 6 = 50 pt，实测「小云雀」29 pt、「LibTV」26 pt 都装得下。
+    static let railVideoValueWidth: CGFloat = 92
+
+    /// 视频区高度：有平台行才有标题行，0 行就完全不占位（旧公式因此保持不变）。
+    static func railVideoHeight(_ videoRows: Int) -> CGFloat {
+        videoRows > 0 ? railVideoHeaderHeight + railVideoRowHeight * CGFloat(videoRows) : 0
+    }
+
+    /// 9 (拖拽条) + 26 × 行数 + 视频区 (16 + 26 × 平台行) + 20 (优惠行) + 20 (状态行)。
+    static func railHeight(rows: Int, videoRows: Int = 0) -> CGFloat {
+        railDragHeight + railRowHeight * CGFloat(rows) + railVideoHeight(videoRows)
+            + railPricingHeight + railStatusHeight
+    }
+
+    static func railSize(rows: Int, videoRows: Int = 0) -> CGSize {
+        CGSize(width: railWidth, height: railHeight(rows: rows, videoRows: videoRows))
+    }
+
+    /// 按可用屏高截断行数，至少保留一行，避免把 12 写死。
+    /// 拖拽条、优惠行、状态行和视频区都恒定占位，必须先扣掉；
+    /// 视频区优先保留，屏高不够时先砍账户行。
+    static func railRowCapacity(screenHeight: CGFloat, videoRows: Int = 0) -> Int {
+        let fixed = railDragHeight + railPricingHeight + railStatusHeight + railVideoHeight(videoRows)
+        return max(1, Int(floor((screenHeight - fixed) / railRowHeight)))
+    }
+
+    /// 竖条实际渲染的账户行数：可见账户与屏高容量取小。
+    static func railRows(visibleAccounts: Int, capacity: Int) -> Int {
+        min(max(visibleAccounts, 0), max(capacity, 1))
+    }
+
+    static func railRows(visibleAccounts: Int, screenHeight: CGFloat) -> Int {
+        railRows(visibleAccounts: visibleAccounts, capacity: railRowCapacity(screenHeight: screenHeight))
+    }
+
+    /// 低于该百分比的账户在竖条里标红并置顶；30 本身不算。
+    static let railLowPercentThreshold = 30
+
+    /// 竖条**真实低余额告警**判定：只有「有百分比读数且低于 30」才算。
+    ///
+    /// 读取失败 / 未配置 / 加载中都不是低余额 —— 它们是「还没有结论」。1.5.19
+    /// 把它们一起算成告警，于是这些账户既被染成告警红、又被置顶排序，用户真正
+    /// 要看的「Codex 5%」被挤到第 8 行。告警色和置顶优先级只留给真正的低读数，
+    /// 失败 / 未配置改走 `railShowsProblemState` 的中性分组（次要色、不抢首位）。
+    ///
+    /// 积分类账户（没有百分比）不参与，加载中也不参与 —— 它还没得出结论。
+    static func railEmphasizesLowBalance(_ reading: BalanceReading) -> Bool {
+        switch reading.state {
+        case .ok, .stale:
+            return reading.percent.map { $0 < railLowPercentThreshold } ?? false
+        case .failed, .unconfigured, .loading:
+            return false
+        }
+    }
+
+    /// 读不到数的账户（失败 / 未配置）。这不是告警，是「需要用户处理」的状态，
+    /// 竖条上只用次要色，不标红。
+    static func railShowsProblemState(_ reading: BalanceReading) -> Bool {
+        switch reading.state {
+        case .failed, .unconfigured: return true
+        case .ok, .stale, .loading: return false
+        }
+    }
+
+    /// 竖条展示顺序，三段固定分组：
+    ///
+    /// 1. 真实低余额（`railEmphasizesLowBalance`），按百分比升序 —— 真正的告警永远在最上面；
+    /// 2. 失败 / 未配置，保持传入顺序 —— 需要处理，但绝不把真实告警挤下去；
+    /// 3. 其余（正常读数、积分类、加载中），保持传入顺序。
+    ///
+    /// 纯函数，不改动 `EnergyStore` 的排序。
+    static func railOrderedReadings(_ readings: [BalanceReading]) -> [BalanceReading] {
+        let indexed = readings.enumerated().map { (offset: $0.offset, reading: $0.element) }
+        let alerts = indexed
+            .filter { railEmphasizesLowBalance($0.reading) }
+            .sorted { lhs, rhs in
+                let left = lhs.reading.percent ?? 0
+                let right = rhs.reading.percent ?? 0
+                // sorted 不保证稳定；同一百分比时按原顺序，置顶账户之间的相对次序才可预期。
+                return left == right ? lhs.offset < rhs.offset : left < right
+            }
+        let problems = indexed.filter {
+            !railEmphasizesLowBalance($0.reading) && railShowsProblemState($0.reading)
+        }
+        let rest = indexed.filter {
+            !railEmphasizesLowBalance($0.reading) && !railShowsProblemState($0.reading)
+        }
+        return (alerts + problems + rest).map { $0.reading }
+    }
+
     /// The account grid wraps its rows in 2pt vertical padding top and bottom;
     /// the window must reserve those 4pt or the footer overflows the frame.
     static let compactGridVerticalPadding: CGFloat = 4
 
-    /// 网格中实际展示的账户数：按 readings 原序最多取 6 个。
+    /// 网格中实际展示的账户数：按 readings 原序最多取 12 个。
     static func visibleAccountCount(for accounts: Int) -> Int {
         min(max(accounts, 0), compactVisibleAccountLimit)
     }
@@ -60,7 +215,7 @@ enum EnergyPanelLayout {
         Array(readings.prefix(compactVisibleAccountLimit))
     }
 
-    /// 0 个账户保留一行空状态；1–3 一行；4–6 两行；7 个以上仍两行。
+    /// 0 个账户保留一行空状态；1–3 一行；4–6 两行；7–9 三行；10–12 四行。
     static func accountRows(for accounts: Int) -> Int {
         let visible = visibleAccountCount(for: accounts)
         return max(1, (visible + compactAccountColumns - 1) / compactAccountColumns)
@@ -96,7 +251,7 @@ enum EnergyPanelLayout {
     }
 
     /// 状态条单项形态。Mini 宽度固定，项数决定每项可用宽度，因此按项数确定性降级。
-    enum StatusStripItemStyle {
+    enum StatusStripItemStyle: Equatable {
         /// 完整文案：1 项时保留。
         case full
         /// 图标 + 短文案：2 项时使用。
@@ -107,11 +262,27 @@ enum EnergyPanelLayout {
 
     /// 当前实际显示项数对应的形态：
     /// 1 项（约 276 pt）→ full；2 项（约 138 pt）→ compact；3 项（约 92 pt）→ icon。
-    static func statusStripPresentation(for itemCount: Int) -> StatusStripItemStyle {
+    /// 侧边条传入自己的可用宽度，仍复用同一条降级规则，不另写一套。
+    static func statusStripPresentation(for itemCount: Int,
+                                        availableWidth: CGFloat = compactWidth) -> StatusStripItemStyle {
         guard itemCount > 0 else { return .full }
-        let itemWidth = (compactWidth - 2 * contentInset) / CGFloat(itemCount)
+        let itemWidth = (availableWidth - 2 * contentInset) / CGFloat(itemCount)
         if itemWidth >= statusItemMinimumLabelWidth { return .full }
         if itemWidth >= statusItemMinimumCompactWidth { return .compact }
+        return .icon
+    }
+
+    /// 竖条状态行专用阈值：整条只有 168pt，两项各约 74pt，套用横条的 120 阈值会直接掉到
+    /// 纯图标形态——只剩一个计时图标和一个绿点，用户看不出是什么。竖条里"图标 + 两三个字"
+    /// 在 60pt 以上就够读，所以单独给一套更低的阈值。
+    static let railStatusItemMinimumLabelWidth: CGFloat = 140
+    static let railStatusItemMinimumCompactWidth: CGFloat = 44
+
+    static func railStatusStripPresentation(for itemCount: Int) -> StatusStripItemStyle {
+        guard itemCount > 0 else { return .full }
+        let itemWidth = (railWidth - 2 * railContentInset) / CGFloat(itemCount)
+        if itemWidth >= railStatusItemMinimumLabelWidth { return .full }
+        if itemWidth >= railStatusItemMinimumCompactWidth { return .compact }
         return .icon
     }
 }

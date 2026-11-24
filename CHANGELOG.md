@@ -1,5 +1,381 @@
 # 更新日志
 
+## 已本机安装（2026-11-24）· 右键改在浮窗窗口层按事件对象判定，不再猜 currentEvent（v1.5.21 · 第 110 版）
+
+需求：用户反馈「右键很不稳定」，现场在浮窗里（贴边竖条 / 展开页内容区），失败表现是「根本不弹」——不是闪一下消失，是压根不出来，再右键一次可能就行。约束：不改菜单项内容、顺序、文案；不破坏左键点击控件、拖动浮窗（横条整条可拖 / 竖条只有顶部拖拽条）、hover、点按跳转、Esc 收起、窗口显隐；`PanelMenuRouting` 纯函数表与 `--self-test` 的 panel-menu-routing 断言必须继续通过；不安装、不碰用户正在用的进程。
+
+### 行为
+
+- 根因（已在代码与实测日志里二次确认）：1.5.19 / 1.5.20 把「这次是不是右键」的判定放在 `PanelContentView.hitTest(_:)` 里，判据是 `NSApp.currentEvent`（经 `PanelEventProbe.current()`）。但 `hitTest` 会被 AppKit **和** SwiftUI（NSHostingView 的布局、hover 追踪、光标更新、无障碍树构建）在事件分发之外反复调用，`NSApp.currentEvent` 在那些调用里根本不是本次鼠标按下。判成 false 就把右键交还给 SwiftUI 子视图（按钮 / `ScrollView` / `TimelineView`），它们把事件吃掉，`rightMouseDown` 永远收不到 → 菜单根本不弹。同一坐标同一手势，按下去的时机不同结果就不同，这就是「不稳定」。
+  - 另一条真实机制同时存在（这次的反例测试把它量化了）：即使不劫持命中，右键还能沿响应链冒泡到容器，所以「背景缝隙能弹、被 SwiftUI 盖住的点不弹」——用户看到的「有时有、多数没有」。修复前这份路由在资讯页 365 个采样点里漏 194 点。
+- 修法（路线 A：窗口层拦截）：`EnergyFloatingPanel` 新增 `sendEvent(_:)` 重写与 `interceptMenuTrigger` 回调，事件对象就在手上，用 `PanelMenuRouting.isMenuTrigger(type:modifiers:)` 判一次：命中则转给 `PanelContentView.handleMenuTrigger(_:)` 弹菜单并 `return`，不再下发给 SwiftUI；其余事件 `super.sendEvent(event)` 原样走。`handleMenuTrigger` 只认传进来的这个 event，另加两条守卫（窗口已挂上、点击点落在容器 bounds 内），不读 `NSApp.currentEvent`、不读任何探针。
+  - 为什么选 A 而不是 `NSEvent.addLocalMonitorForEvents`：本地事件监视器挂在进程全局，要自己判断「这个右键是不是落在浮窗上」、还要和别的监视器抢顺序，而且同样拿不到「窗口内部怎么派发」的上下文；窗口 `sendEvent` 是事件在浮窗里唯一的入口，判据最窄、最容易验证，失败时也只会退回「不下发」这一种可枚举的行为。本地监视器还必须在退出时精确摘除，多一个生命周期风险点。
+- `PanelContentView.hitTest` 里那条「猜当前事件是不是右键就返回 self」的分支**删掉**了，只保留既有的「左键拖动交给本视图」分支（一字未改）。右键 / Control+左键从此不在 `hitTest` 里做判断，因此 SwiftUI 在事件之外反复调 `hitTest`（布局 / hover / 光标 / 无障碍树）也不再有任何误判机会。
+- Control+左键：仍与右键等价，但改在窗口层拦截，`PanelContentView.mouseDown` 里那条 `control → rightMouseDown` 分支保留下来（旧代码语义只在这一处定义，直接调用处理器的场景仍走得到）。副作用是这条路径再也不会计入 AppKit 的「左键按下」记账，自测里为它写的抬起补偿成了纯保险。
+- 菜单弹出这一步没有换 API：仍是 `PanelMenuPresenter.popUp` → `NSMenu.popUpContextMenu(menu, with: event, for: view)`，与 1.5.20 一字不差。理由：这条路径在本机已被证明「能弹」（用户就是偶尔能弹出来），换 API 等于把唯一确定能工作的一环也变成未知；而它同时也是状态栏图标右键用的那条调用，accessory 型 App 从状态栏右键不会抢焦点。实际会不会让 App 变 active 无法在进程内测出来（自测把弹出替换成记录器），所以没有为它加任何「事后 deactivate」之类的补丁，避免引入无法验证的行为。
+- 不改的部分：菜单项内容 / 顺序 / 文案 / 快捷键、左键点击控件、拖动浮窗（横条整条 / 竖条仅顶部拖拽条）、hover、点按跳转、Esc 收起、窗口显隐与尺寸形态切换、额度采集与只读 CLI / HTTP / MCP，全部未动。
+- 追加修复（QA 复审发现，同一轮内修掉）：拖拽中按右键时，菜单是模态的、会接管事件队列，左键抬起再也回不到 `mouseUp`，于是 `pointerTracking` / `dragWindowOrigin` / `trackingCompact` 三个状态滞留 —— 之后竖条账户行点不开（`hitTest` 因为 `pointerTracking != nil` 把之后每次左键都收归容器）、下一次点击按上一条拖拽起点重算位置导致窗口瞬移（实测 156pt），并把错误坐标写进 `UserDefaults`。现在 `handleMenuTrigger` 在弹菜单前调 `endInterruptedDrag()`，口径与 `mouseUp` 一致：只按下没移动过不调 `dragDidEnd()`，真拖过就按用户拖到的位置收尾并持久化、贴边吸附照旧。QA 的边界脚本 `qa/right-click-2026-11-24/tools/run-panel-menu-trigger.sh --require-no-hazard` 由「核心 55 通过 + 3 条隐患复现（退出码 2）」变为「核心 58 通过 + 隐患探针全通过（退出码 0）」。
+
+### 验证
+
+- `--self-test` 通过（退出码 0，含 panel-menu-routing 断言），`scripts/check-ui-style.sh` 通过。
+- `--right-click-self-test`（构建产物，11 组形态 / 页面 × 网格 18）通过（退出码 0）：**网格采样 3941 点、右键弹出 3941 次（3941/3941）**；每组另有 Control+左键 50~54 点全弹、纯左键 33~36 点零误弹、右键 / Control+左键 / 「更多」 / 状态栏四路菜单指纹 46 行逐项一致。加密网格 `--grid 40` 重跑同样通过（**18412/18412 点**，退出码 0）。
+- **新增 F 段（正面证据，消除旧盲区）**：不装任何探针、不合成 `NSApp.currentEvent`，直接把事件交给窗口的 `sendEvent`，整片网格 + 点名区域逐点右键 —— **3966/3966 点全部弹出**，且记录器在每次弹出时取证的「`currentEvent == nil` 且未装兜底事件」次数为 3966/3966。旧盲区是 A 段先 `PanelEventProbe.install(...)`，`current()` 恒有值且恒是右键，3974 点全过却从没验证过真实的 `currentEvent` 判定路径；现在 F 段在 `currentEvent` 恒为 nil 的条件下仍然是全弹，说明判据只可能来自事件对象本身。
+- **新增 G 段（反例，证明 F 不是空转）**：同一批点、同样「没有当前事件」的条件，用逐行复刻修复前路由的 `BaselinePanelContentView` 再跑一遍 —— 旧实现只弹出 348/350（横条）、323/331（竖条）、345/365（8 个展开页各漏 20 点）、171/365（资讯页漏 194 点），合计漏 364/3966 点，这 364 点全部被这次修复救回（`--grid 40` 下同样是旧实现漏、新实现全弹）。
+  - 旁证：同一份旧实现在不同跑法下漏的点数并不固定（资讯页单独跑 `--only 资讯 --negative-control` 时漏 49 点，整轮跑批里漏 194 点）。旧实现的成败取决于 SwiftUI 宿主视图当时的布局 / key 窗口 / 响应链状态，这正是“同一位置有时弹有时不弹”的成因；新实现在所有跑法下都是全弹。旧实现的漏点数量级也随版本里的界面改动而变（11-21 记录里同一份复刻在横条上漏 152/346，本版只剩 2/350），所以本次只用「同一轮里新旧两条路径逐点对照」下结论，不跨版本比绝对漏点数。
+- **顺带查清「11 组抢前台」**：v1.5.20 那轮 `--right-click-self-test` 的 11 组 `active=true frontmostIsUs=false` **不是右键弹菜单造成的**。加 `--focus-trace` 跑基线（改动前）定位到翻转点：A 段（整片网格右键）之后 `active=false`，**B 段（Control+左键 = 合成 `leftMouseDown`）之后才变成 `active=true`、`keyWindow=EnergyFloatingPanel`**；整段运行里系统前台应用始终是用户那个应用。也就是说这是「进程内合成左键按下」触发 AppKit 记账的产物，与 `NSMenu.popUpContextMenu` 无关。修复后 B 段被窗口层先一步拦走、不再下发，翻转只剩 C（纯左键）与 G（旧路由反例），自测每段派发后立刻 `NSApp.deactivate()` 还原并打印「哪一段翻转过」，11 组假失败消失。硬失败判据仍是 `frontmostIsUs`、以及每组开头的 `active` —— 真有代码去抢焦点照样会红。
+- `scripts/test-mini-interaction.sh` 通过（退出码 0），含 `PASS AppKit mouse account` ×5、`PASS AppKit drag does not navigate`、`PASS AppKit night watch toggle`、`PASS AX Press account` ×5，确认左键点按与拖动没有被这次改动带偏；日志里若干 `UNVERIFIED actual Space key …` 是既有环境限制（11-15 / 11-16 的日志里同样有），与本次无关。
+- 构建：`CODEX_PET_ENERGY_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`、独立 scratch path `.build-rctest`、`--disable-sandbox`、`release`，构建通过。
+- **未验证（需要真人）**：① 真实鼠标在浮窗里右键 —— 自测全程用进程内合成事件、不碰光标，所以「真人右键一定弹」这一步只能由用户确认；② `NSStatusBarButton` 的 `sendAction(on:)` 掩码是否真把右键送进 action（往 `NSControl` 派发合成右键会进 AppKit 单元跟踪并卡死主线程），这一条与 1.5.19 起记录的遗留项相同。
+
+### 版本与安装
+
+- `Resources/Info.plist` → `1.5.21` / `110`；`CHANGELOG.md` 本条。
+- **已安装（2026-11-24 21:56）**：先把 1.5.20 / 109 整包备份到 `qa/install-backup-2026-11-24-v1.5.20/`，组装 `qa/release-1.5.21/算力环.app`（二进制 sha256 `6c0bf020…`，`CFBundleBuildDate 2026-11-24`），退出 PID 881 后 `ditto` 覆盖 `~/Applications/算力环.app`，`codesign --verify --deep --strict` 通过、安装版与组装版哈希一致，`open` 后 `--cli status` 读回 `1.5.21 / 110 / 2026-11-24`，自动隐藏仍生效（7 个账户 hidden）。
+- 安装后竖条又被 `visibleFrame` 钳到右上角（`x 2324→2277`、上边缘 `532→602`），已按上次口径把 `energy-rail-top-y` 与 `energy-rail-x` 写回原值并重启，`--cli status` 确认回到 `x 2324 / y_top 532`。这是既有的位置钳制行为，与本次右键改动无关。
+- 本轮代码在 `.build-rctest` 构建；**未 commit、未 push、未打 tag**。日志在 `qa/right-click-2026-11-24/logs/`（`baseline-grid18.txt` 改动前含 `--focus-trace`、`after-grid18.txt` 改动后、`after-grid40.txt`、`after-negative-control-news.txt`、`panel-menu-trigger-before-fix.txt`、`panel-menu-trigger-after-fix.txt`、`self-test.txt`、`test-mini-interaction.txt`、`check-ui-style.txt`）。
+
+## 已本机安装（2026-11-23）· 竖条只把真实低余额置顶，自动隐藏策略与磁盘偏好强制一致（v1.5.20 · 第 109 版）
+
+需求：用户截图里贴边竖条前 7 行全是「未配 / 失败」红字，真正在意的 Codex 5% 被挤到第 8 行；同时 `energyctl status` 报 `autoHideInactiveAccounts: false`，而 `defaults read com.local.codex-pet-energy energy-auto-hide-inactive-accounts` 是 `1`，运行期策略和持久化偏好对不上，用户明确不想看见的账户仍常驻竖条。要求：① 磁盘偏好是唯一可信来源，外部改写要能被运行中的进程追上；② 拆分「低余额告警」与「读不到数」两个概念，告警色与置顶只留给真实低读数；③ 校验自动隐藏策略对全部账户来源的归属，包括有客户端却没登记 bundle id 的 ZCode / Grok Bot；④ 菜单项 tooltip 与策略同步，不再手写固定几个应用。
+
+### 行为
+
+- 根因一（可见性失配）：`EnergyStore.autoHideInactiveAccounts` 只在 init 里从 `UserDefaults` 读一次，之后没有任何同步机制；外部（`defaults write`、自动化脚本、另一份 App 副本）改写 `energy-auto-hide-inactive-accounts` 时内存值原地不动，`--cli status` 报的是内存值，于是出现「磁盘 1 / 内存 false」的分叉。现在新增 `EnergyStore.syncAutoHideFromDefaults()` 作为唯一同步入口，三条路径共用：① 订阅 `UserDefaults.didChangeNotification`（`object: defaults`，主队列 + `Task { @MainActor }`）；② 已有的 15 秒时钟 `tick(now:)` 兜底轮询（跨进程写入时通知不保证送达，值一定会重新读）；③ `EnergyPanelController.applyControl` 与 `makeMenu` 在构造 status / 菜单之前对齐一次。写入侧用 `isApplyingAutoHidePreference` 守卫，自己写盘触发的通知不会再绕回来重算；`setAutoHideInactiveAccounts` 改成先落盘再改内存。`deinit` 摘掉块式观察者。
+- 根因二（策略归属）：`AccountVisibility.clientBundleIdentifiers` 只登记了 8 个来源，`grokbot` 没有归属——它以 `.failed` 出现时既不走「客户端没开就隐藏」这一支，就常驻竖条。本机 `/Applications/Grok Bot.app/Contents/Info.plist` 的 `CFBundleIdentifier` 是 `com.anysphere.sand`，与它自己写的 `~/Library/Application Support/Grok Bot/sand-secrets.json` 同一套命名，据此登记 `grokbot → com.anysphere.sand`，行为与 Qoder CN / Trae CN 一致：客户端开着就显示，关掉就退出 Mini 条。新增 `AccountVisibility.unmanagedProviderIDs`（`deepseek`、`zcode`）把另一支显式写出来，测试断言 `BalanceProvider.allCases` 的每个 case 都必须落在其中一支，不能再出现「加了来源忘了归属」。
+- ZCode 有意**不**登记客户端：它的桌面 App 用 `dev.zcode.app` 这个 bundle id（本机 `~/Library/Preferences/dev.zcode.app.plist` 2026-11-05 仍在更新、`~/Library/HTTPStorages/dev.zcode.app` 也在），但 2026-11-23 在 `/Applications`、`~/Applications` 与 Spotlight 里都找不到这个 App；而额度只用 `~/.zcode/v2/credentials.json` + `https://zcode.z.ai` 读，桌面 App 根本不用开。登记它等于「只要不装回那个 App，ZCode 就永远从 Mini 条消失」，把还能读到的数据藏起来。所以保持 `unconfigured` 才隐藏，理由写在 `AccountVisibility.unmanagedProviderIDs` 上方，没有猜任何没验证过的 bundle id。
+- 根因三（告警误判置顶）：`EnergyPanelLayout.railFlagsLowBalance` 对 `.failed` / `.unconfigured` 返回 `true`，于是这些账户既被染成告警红（`EnergyVisualStyle.railLowBalanceAccent`）又被 `railOrderedReadings` 当成「0%」置顶排到 29% 之前——截图里前 7 行全是它们。现在拆成两个概念：`railEmphasizesLowBalance` 只对 `.ok` / `.stale` 且 `percent < 30` 返回 `true`（决定红色与置顶）；`railShowsProblemState` 标出「失败 / 未配置」这个中性分组。`railOrderedReadings` 改成三段固定分组：真实告警（按百分比升序）→ 失败 / 未配置（保持传入顺序）→ 其余（保持传入顺序），保证真实告警永远在最上面，并且 `prefix(rows)` 截断时先保留告警。仍是纯函数，不改 `EnergyStore` 的排序。
+- 竖条渲染同步：`SideRailView` 的 `isLow` 改接 `railEmphasizesLowBalance`，`失败 / 未配 / …` 短词一律 `.secondary` 次要色，不再用告警红。横条（`CompactAccountCell`）本来就没有告警红——只有「有读数 = `.primary`、没读数 = `.secondary`」，改成新语义后两形态一致，不存在只修竖条的偏差。
+- 菜单 tooltip：`自动隐藏未打开应用的账户` 的说明改为 `AccountVisibility.autoHideMenuToolTip`，由 `BalanceProvider.allCases` + 策略本身生成（当前列出 9 个客户端绑定来源与 DeepSeek / ZCode 两个无客户端来源），来源增减时文案自动跟上，不会再出现「代码覆盖 9 个、文案只写 5 个」。
+- P1（数值单位歧义）**改了文案、没改视觉**：竖条数值列固定 72 pt，`Mini.value` 下「1,729.7」实测已占 66 pt（余 4 pt 正好是预留量），再加一个「分」字（约 10 pt）必然触发 `minimumScaleFactor` 缩小甚至截断，所以不加后缀。改为在 help 与无障碍里写明口径：新增 `CompactAccountCell.railValueDescription`（`剩余 5%` / `余额 ¥15.9` / `1,729.7 积分` / `406万 tokens`），竖条 help 由 `推荐使用；状态；口径；单击打开 X` 拼成，`accessibilityValue` 原本就带单位，两处同源。
+- 不改的部分：额度采集、账户排序引擎、自动隐藏的判定语义（客户端不开 / 未配置才隐藏、Codex 永不隐藏）、Mini 尺寸与行高、状态条、视频算力区、只读 CLI / HTTP / MCP 的字段（`autoHideInactiveAccounts` 字段名与位置未动，只是值现在一定等于磁盘）。
+
+### 验证
+
+- `CodexPetEnergy --self-test` 通过（退出码 0），新增两组断言：`checkAutoHidePreference`（外部写 `false` → 内存追上；改回 `true` → 内存追上；重复写不产生额外动作；关掉自动隐藏后隐藏集合清空）与 `checkRailAlertOrdering`（failed / unconfigured 不算告警、不进置顶；30% 不越阈值；7 个未配 / 失败 + Codex 5% 时 Codex 必须第一行；排序不丢行不重行）。
+- `zsh scripts/test-mini-layout.sh`（26.5 SDK）退出码 0，含改写后的 `verifyLowBalanceContract`（新增 failed 不置顶、unconfigured 不置顶、Codex 5% 排第一、9% 越过更早的失败行、`railValueDescription` 三条口径断言）。
+- `zsh scripts/test-balance.sh` 与 `zsh scripts/test-rail-video.sh` 重跑，确认既有可见性 / 数值文案契约未被破坏，日志见 `.build-rctest/logs/`。
+- 构建：`CODEX_PET_ENERGY_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`、独立 scratch path `.build-rctest`、`--disable-sandbox`、`release`，构建通过。
+
+### 版本与安装
+
+- `Resources/Info.plist` → `1.5.20` / `109`；`CHANGELOG.md` 本条。
+- **已安装（2026-11-23 11:12）**：先把 1.5.19 / 108 整包备份到 `qa/install-backup-2026-11-23-v1.5.19/`，组装 `qa/release-1.5.20/算力环.app`（二进制 sha256 `102314b0…`），退出 PID 906 后 `ditto` 覆盖 `~/Applications/算力环.app`，`codesign --verify --deep --strict` 通过且安装版与组装版哈希一致，`open` 后 `--cli status` 读回 `1.5.20 / 109 / 2026-11-23`。
+- **安装后现场验证（真实截屏，`qa/verify-2026-11-23/`）**：竖条从 15 行降到 5 行（Codex / DeepSeek / 豆包 / WorkBuddy / Grok Bot），7 个账户进入 hidden（gemini、workbuddyintl、dumate、qwenwork、qoder、trae、zcode），界面上不再出现「未配」；Codex 4% 与 WorkBuddy（剩余 8%）占用告警红并置顶，豆包「失败」为次要色、排在告警之后再正常读数之前。窗口高度随账户数由 429 收到 247。
+- **跨进程偏好同步实测**：外部 `defaults write … false` 后 3 秒内 `status` 读回 `autoHide=false / hidden=0`，写回 `true` 后 3 秒读到 `true / hidden=7`，窗口在数秒内收缩回 247（不在同一帧完成，可接受）。
+- **环境性插曲（非代码回归）**：首次启动那一轮 gemini / doubao / qoder / grokbot 四个走网络的账户全部 30 秒超时；同时刻用备份的 108 启动则全部正常。重启 109 后四个账户全部恢复（Qoder 0 积分、Grok Bot 77%、豆包仍是「接口未返回额度窗口」）。判定为偶发连接卡死，未改任何网络代码；若复现需查 URLSession 连接复用。
+- **位置**：安装后竖条被 `visibleFrame` 钳到右上角（`x 2324→2277`、上边缘 `532→145`）；`x` 是避开右上占位的正常保护，上边缘由主理人恢复原值（`energy-rail-top-y=908`），重启后稳定在同一位置。
+- 未 commit、未 push、未打 tag。
+
+## 已本机安装（2026-11-21）· 修掉「右键没反应」（v1.5.19 · 第 108 版）
+
+需求：用户反馈「右键没反应」。要的效果是在浮窗里任何位置右键（或 Control+左键）都能打开与「更多」按钮同一份菜单，覆盖 Mini 横条、贴边竖条、展开页七个页签的内容区与滚动区，以及菜单栏图标；菜单栏图标左键显示 / 隐藏浮窗的行为不变。约束：不改菜单项内容、顺序与文案；不改左键点击、拖动、点按跳转、Esc 收起、浮窗显隐；不动业务功能。
+
+### 行为
+
+- 根因一（浮窗内）：`PanelContentView.hitTest` 原来只在左键事件（`.leftMouseDown / .leftMouseDragged / .leftMouseUp`）时把命中权收回自己，其余事件一律交还给 SwiftUI 子视图。右键落到按钮、`ScrollView`、`TimelineView` 这些被 SwiftUI 宿主视图覆盖的区域时，事件停在子视图里，`PanelContentView.rightMouseDown(with:)` 根本收不到，菜单自然不弹；只有恰好没被子视图盖住的背景缝隙才有效果，这就是「有时有、多数没有」的现场表现。现在命中判定先按事件类型走：右键按下、Control+左键按下都直接落到本视图，交给同一句 `NSMenu.popUpContextMenu(menuProvider(), ...)`；其余事件（hover、help、无障碍路由、普通左键）仍按原样交还 SwiftUI。
+- 根因二（Control+左键）：`mouseDown` 里 Control+左键转右键的分支被 `isCompact() || isHeaderDragPoint(...)` 限定，展开页内容区与滚动区走不到这里。现在只要按下时带着 Control 就转 `rightMouseDown`，与浮窗形态、区域无关；普通左键的分支顺序一字未动。
+- 根因三（菜单栏图标）：`NSStatusBarButton` 默认只在左键抬起时触发动作，状态项没有订阅右键，所以图标上右键什么都没发生。现在状态项订阅 `[.leftMouseUp, .rightMouseDown]`，`toggleVisibility()` 开头按事件类型分流：右键按下、Control+左键抬起都直接弹 `makeMenu()`（与「更多」同一份、同一顺序），纯左键抬起仍走原来的显示 / 隐藏逻辑。
+- 事件规则单独抽成 `PanelMenuRouting.isMenuTrigger / isStatusItemMenuTrigger`（`PanelContentView.swift`），`--self-test` 可以不等菜单真的弹出来就断言这张表；新增 `PanelMenuRoutingSelfTest`，由 `SelfTest.swift` 挂载。
+- 为了能在「不弹真实菜单、不动鼠标」的前提下验证，另加两个测试化接缝（`PanelEventProbe.swift`）：`PanelEventProbe.current()` 真实事件恒等于 `NSApp.currentEvent`（只有进程内合成事件才用兜底值），`PanelMenuPresenter.popUp / popUpAt` 的默认实现逐字沿用原来那两行 AppKit 调用。再加隐藏入口 `--right-click-self-test`（`main.swift`，不影响正常启动）与自测本体 `RightClickSelfTest.swift`。这三处不改用户可见行为。
+- 不改的部分：菜单项内容、顺序、文案、快捷键一项未动；左键点浮窗跳转、拖动定位、Esc 收起、浮窗显隐、尺寸与形态切换逻辑未动；额度采集、建议、待命、专注、系统页、只读 CLI / HTTP / MCP 未动。
+
+### 验证
+
+按用户 11-22 的要求「不要动我的鼠标」，右键验证全部改成**独立测试实例的进程内合成 NSEvent**（不移动光标、不注入系统事件、不弹真实菜单、不读写用户偏好），旧的 CGEvent 注入方案已作废并移入 `tools/deprecated-real-input/`。
+
+- 合成派发的三条前提实测过：`tools/synthetic-dispatch-probe.swift`（输出 `logs/synthetic-dispatch-probe-2026-11-22.txt`，退出码 0）—— ① `window.sendEvent(合成右键)` 会走完 `hitTest → rightMouseDown`；② AppKit 不为合成事件设置 `NSApp.currentEvent`，所以生产代码写法不变、自测靠 `PanelEventProbe` 兜底；③ `orderOut` 的窗口只剩 `hitTest`、处理器不再被调用，所以自测用「alpha=0 + 屏幕外」而不是隐藏窗口。
+- 全量自测（`qa/right-click-2026-11-21/tools/right-click-selftest.sh`，11 组形态 / 页面 × 网格 18，含负向对照）：**3959 个采样点全部弹出（3959/3959），退出码 0**，日志 `after/selftest-grid18-202547.txt`。每组另含：Control+左键 53~54 点全弹；纯左键 35~36 点零误弹；左键命中路由与「无事件」时 0 点差异；右键 / Control+左键 / 「更多」 / 状态栏四路菜单指纹 46 行逐项一致（同一个 `makeMenu()`）。
+- 负向对照：逐行复刻修复前那份路由的 `BaselinePanelContentView` 在同一批点上跑 —— 横条 152/346 点弹不出、竖条 99/346、展开页 20/363（资讯页 192/363）、Control+左键横条 0/54，证明这套自测真能判出问题，不是空跑。
+- 状态栏分支：判定层实测「右键按下 = 弹菜单、Control+左键抬起 = 弹菜单、纯左键抬起 / 按下 = 不弹」，实际弹出记录 2 次；纯左键显隐回归 `true → false → true` 且期间零误弹。**唯一没进程内验证的一环**：`NSStatusBarButton` 的 `sendAction(on:)` 掩码是否真把右键送进 action —— 往 NSControl 派发合成右键会进 AppKit 单元跟踪并卡死主线程（实测超时），掩码也没有可读回的 getter（探针 `tools/control-action-mask-probe.swift` 留档但故意不运行）。这一条需要用户在菜单栏图标上真鼠标右键一次确认。
+- 零打扰取证：测试实例用独立 bundle id `com.local.codex-pet-energy.rctest` 与独立偏好域；自测进程用 `.prohibited` 启动策略（AppKit 不允许本进程成为活动应用），全程 `App 活跃=false`、系统前台应用不变、本进程在菜单栏层 0 个在屏窗口、测试窗口在屏幕外；跑前跑后用户版 `energyctl status` 完全一致（pid 969 / v1.5.19 / 108 / rail compact / x=2352 y=487）。
+- 自测自身的两处假阳性已修（11-22）：① D 段末尾残留一句无条件 `failures.append`，导致打印 ✅ 却整组判失败（00:15 那轮 32 组失败大部分来自这里）；② 焦点断言过严，把进程内 `keyWindow` / `isActive` 变化当成抢了用户焦点。另外 00:15 那轮「今日用量」起 7 组 0/363 的假失败根因是只派发「按下」不派发「抬起」，AppKit 把窗口卡在按键未放开状态，现在右键按一整击派发、左键按下后补角点抬起，负向对照 11 组全部有效。现场日志保留在 `after/selftest-grid18-200132.txt`、`after/selftest-grid18-201539.txt`。
+- `CodexPetEnergy --self-test` 通过（退出码 0，含新增的 panel-menu-routing 断言）：`logs/self-test-final-2026-11-22.log`；`zsh scripts/check-ui-style.sh` 通过：`logs/check-ui-style-final-2026-11-22.log`；`test-mini-interaction.sh`、`test-dashboard-layout.sh`、`test-rail-video.sh`、`test-system.sh` 用最新源码重跑，结果见 `logs/test-*-2026-11-22.log`。
+- 既有遗留：`scripts/test-mini-layout.sh` 仍在 `Account column width must stay fixed in full` 处以 133 中止，与第 104 / 106 版记录的横条列宽像素对齐旧失败完全相同，本版未修、未放宽阈值。
+
+### 版本与安装
+
+- `Resources/Info.plist` → `1.5.19` / `108`；README「当前运行」与本文同步；`docs/使用说明.md` 的操作表补上「浮窗任意位置右键 / Control+左键打开同一份菜单」和「菜单栏图标右键打开菜单」两行，待命方式的正确入口仍在「更多 → 待命方式」（点 Mini 条待命行只是 3 秒内两次确认开关，不弹出待命方式菜单）。
+- 装前把 1.5.19 / 107 整包备份到 `qa/install-backup-2026-11-21-v1.5.19/`，`scripts/install-app.sh` 装到 `~/Applications/算力环.app` 并启动，`energyctl status` 读回 v1.5.19 / build 108。
+- 11-22 补的测试化改造与自测入口**没有再装一次**（用户当时在干活）。已安装的 108 里有 `PanelMenuRouting`（右键路由修复本体），但没有 `PanelEventProbe` / `PanelMenuPresenter` / `--right-click-self-test` / 静默切页钩子 —— 这些只服务可测性与自测，不改用户可见行为；取证与说明见 `qa/right-click-2026-11-21/logs/installed-108-vs-final-source.txt`。用户空闲时用 `zsh scripts/install-app.sh && open ~/Applications/算力环.app` 对齐即可，构建号是否递增到 109 待定。
+- 未 commit、未 push、未打 tag。
+
+## 已本机安装（2026-11-17）· 展开页新增只读「系统」页（v1.5.19 · 第 107 版）
+
+需求：算力环只显示账户额度，看不出「这台机器现在到底在忙什么」。参照同类菜单栏监控工具，补一个只读的本机系统页：CPU、内存、磁盘、网络、热状态、进程能耗，以及按应用归并的占用排行。三条硬口径先定死：只读（不联网、不调 shell、不落盘、不需要 root）、不伪造数据（读不到就显示「—」，macOS 不给摄氏度就只写热压等级）、不泄露身份（不显示进程路径、PID、UID、用户名、硬件序列号）。
+
+### 行为
+
+- 展开页新增一级页签「系统」，顺序在「趋势」与「省钱灯」之间，共七栏：总览、账户、用量、趋势、系统、省钱灯、情报。窗口尺寸沿用展开页统一的 420×540，内容走 ScrollView，第一屏可见 CPU / 内存 / 磁盘 / 网络四张卡。
+- 六张指标卡：CPU（使用率 + 核心数 + 1 分钟负载）、内存（已用 / 总量 + 百分比条）、磁盘（根卷已用 / 总量，按 `f_bavail` 口径）、网络（下行主值 + 上行副值）、热压等级、可读进程合计能耗。进度条全部灰阶，不引入新色相。
+- 热状态显示 macOS `ProcessInfo.thermalState` 的等级（正常 / 偏热 / 较热 / 过热），卡片内注明「macOS 仅提供热压等级，不显示摄氏度」，并同时显示低电量模式是否开启。不调用 SMC、IOHID 一类私有接口去凑温度数字。
+- 能耗只显示「进程能耗（可读进程合计）」，由 `proc_pid_rusage(RUSAGE_INFO_V6).ri_energy_nj` 的区间增量折算成瓦；读不到显示「—」，不补 0，并注明「读不到能量计数器的进程不计入」。
+- 「占用最高的应用」卡按最外层 `.app` 归并进程（Helper、XPC Service、Frameworks 里的 `.app` 都并进同一个应用），行内只有应用名、进程数与当前指标值；CPU / 内存 / 能耗三个排序键用分段选择器切换，快照里存的是三维各自 Top 5 的并集，切换排序不重新采样。
+- 采样节奏：只在系统页可见时每 2 秒一次；首轮只建基线，0.5 秒后补第一个真读数。切走页签、隐藏浮窗、App 整体隐藏、退出应用都会停表并丢弃基线；`startsTimers == false` 的自检与演示路径绝不启动真实采样。离开页面保留上次读数，回来继续。
+- 入口三处：展开页「系统」页签、状态栏「更多 → 打开系统监测」、`energyctl show system`。系统页的刷新只重读本机计数，不顺带打视频算力接口（`EnergyRefreshRequest.isSystemOnly`）。
+- 数据源全部是本机公开接口：`host_processor_info`、`host_statistics64` + `host_page_size`、`statfs`、`getifaddrs`（排除 lo0）、`proc_listpids` + `proc_pid_rusage`、`getloadavg`、`IOPSCopyPowerSourcesInfo` 系列（只读供电来源 / 容量 / 是否充电四个键）。进程路径与 `proc_name` 只在内存里用于派生显示名，派生结果之外不保留、不进快照、不打日志。
+- 缺值与异常口径：首次采样、睡眠唤醒后的间隔异常（elapsed ≤ 0 或 > 10 秒）、核心数变化都重建基线而不是给速率；32 位网卡计数器回绕按一次 wrap 修正，计数器被清零导致的荒谬速率直接丢弃；PID 复用由 `ri_proc_start_abstime` 识别，能量计数器回退的进程这一轮不计能耗。任一维度失败只让那一格显示「—」，并在页脚给一句「有 N 项读数本机暂时取不到」，整页不空白。
+- 为放下第七个页签，页签字号按真实字体实测收到 11 pt、图标间距 3 pt（`CompactTabLabelStyle`）：420 pt 面板里每格预算 (380 − 12 − 6) / 7 = 51.7 pt，最长的一页实测 50 pt，留 1.7 pt 余量。不用 `minimumScaleFactor` 静默缩字。
+- 不改的部分：Mini 横条与贴边竖条不显示系统指标；账户额度语义、建议、排序、自动隐藏、刷新节奏、只读 HTTP API / MCP schema、待命与专注功能一字未动。
+
+### 验证
+
+- 新增 `scripts/test-system.sh`：`SystemMetricsSelfTest` 覆盖 CPU tick 差值与核心数变化、内存公式的钳位、磁盘 `total − free`、网络回绕与清零、能耗差值与 PID 复用、按 `.app` 归并、三维 Top 5 并集与稳定排序、缺值格式化、脱敏（不含路径 / PID / 用户名，热压文案不含度数符号）；实机冒烟测试断言读数在合法区间、标签不含路径形状。两条 PASS。
+- `CodexPetEnergy --self-test` 新增 `SystemMetricsSelfTest.check` 与系统页接线断言：模式与页签映射、`forPage(.system)` 只有 `system = true`、`isSystemOnly`、420×540、`startsTimers == false` 时 `setMode(.system)` 不启动采样、离开页面保留上次读数；`ControlSelfTest` 补 `show system` 正向与多余参数反向断言。全部通过。
+- `zsh scripts/check-ui-style.sh` 通过（页签字号改动未引入新色相，系统页文本全部走 `EnergyTypography` 角色）。
+- `zsh scripts/test-dashboard-layout.sh` 通过：`Tests/DashboardSnapshots.swift` 的模式列表加入 `.system`，深浅两外观 × 四场景渲染，演示快照只用通用应用名与合成数值；七页签在 420 pt 下无截断。
+- 安装后现场核对见 `qa/system-monitor-2026-11-17/`（构建与测试输出、系统页深浅色截图、三个排序键截图、采样暂停 / 恢复记录、本机占用测量与脱敏检查结论）。
+
+## 已本机安装（2026-11-16）· 贴边竖条数值全部改为完整数字（v1.5.18 · 第 106 版）
+
+需求：上一版把视频算力放进竖条时，为了让 56 pt 数值列装得下，积分被压成 `35.0K` / `6.3K`。缩写与总览页视频卡、鼠标提示里的精确积分是两个口径，用户看到的是「约数」，也无法确认数字有没有读错。用户口径是「直接数字，不要k」，覆盖整条侧边条，不只是视频两行：第 105 版先改了视频两行，第 106 版把账户行的积分也改成完整数字，同一候选内完成，不另起版本号。
+
+### 行为
+
+- 竖条视频平台行的数值改为完整积分：`35,048`、`6,330`、`1,234,567` 都按 `EnergyTypography.Mini.value`（17 pt）原字号显示，不做 K / M 缩写；小数仍按既有口径只保留 1 位（`1,729.7`）。
+- 数值口径三处合一：行上的数、help 里的「当前积分 …」、总览页视频卡的积分都走同一个 `VideoComputeText.points(_:)`，不再存在第二套格式化函数。
+- `VideoComputeText.compactPoints(_:)` 随之删除，无残留调用点。
+- 三态与缺值规则一字未改：loading「…」、failed「失败」、unconfigured「未配」、读不到数值「—」，任何情况都不补 0；stale 仍显示上次读数并用次要色。
+- 为装下完整数字，新增竖条视频行专用常量 `EnergyPanelLayout.railVideoValueWidth = 92`；账户行用 `railValueWidth`，两列都右对齐到同一条 `railContentInset`（10 pt）边线，168 pt 宽度与行高公式都不变。
+- 92 pt 而非工单举例的 68 pt，也不是先试的 88 pt：用 `NSHostingView` 按 `Mini.value`（17 pt rounded semibold + 等宽数字）实测 `6,330` 50 pt、`33,974` / `35,048` 61 pt、`1,729.7` 66 pt、`1,234,567` 88 pt（`qa/rail-full-number-2026-11-16/logs/measured-widths.txt`）。68 pt 连七位积分的前四位都装不下，只能靠 `minimumScaleFactor` 缩字号；88 pt 恰好等于七位带逗号的实测宽度，余量为零。取 92 pt 留 4 pt 余量，剩下的名字预算 148 − 92 − 6 = 50 pt，实测「小云雀」29 pt、「LibTV」26 pt 都装得下。
+- 账户行（WorkBuddy / WorkBuddy AI / 百度搭子）的积分同样写完整数字：`1729.72 → 1,729.7`，带千分位逗号、固定 1 位小数，不再出现 `1.7K`。取值收在新建的纯函数 `CompactAccountCell.railValue(for:)` 里，只被侧边条调用；横条（bar）继续用共享的 `formattedValue(for:isDense:)`，窄行仍给 `1.7K`，一行代码都没改到横条。
+- 账户行其余口径逐字不变：DeepSeek 的 ¥ 金额、百分比窗口、千问办公 / Qoder CN / Trae CN 的既有写法都沿用共享格式化结果；只有共享结果给出 K / M 缩写时（DeepSeek 余额 ≥ 1000 的极端情况），侧边条才把它还原成同值的完整数字（`123K → 123,456.8`）。三态短词仍是「失败 / 未配 / …」，不补数字。
+- 账户行数值列从 56 pt 加宽到 72 pt（`railValueWidth`），是「名字不截断」与「数字不缩小」的交集：实测 `1,729.7` 66 pt，加 4 pt 余量要 70；名字预算 = 148 − 数值列 − 6，最长的「WorkBuddy AI」实测 66 pt，加 4 pt 余量要 70 ⇒ 数值列上限 72。取 72 时两件事同时成立（66 + 6 ≤ 72、66 + 4 = 70 ≤ 70），再宽就要吃掉账户名的余量——工单要求不挤掉名字，所以不加到视频行的 92 pt。
+- 竖条尺寸与布局公式不变：宽仍 168 pt，六账户 + 两视频行高度仍 9 + 26×6 + 16 + 26×2 + 20 + 20 = 273 pt；屏高截断规则不变（先砍账户行，视频区保持完整）。
+- 不改的部分：总览页视频卡、横条（bar）形态与窄行缩写、CLI / HTTP / MCP 输出、视频与账户的采集刷新节奏、账户额度语义与建议、排序与自动隐藏、只读 API schema、鼠标提示与 VoiceOver 用的原始读数。
+
+### 验证
+
+- `Tests/VideoComputeTests.swift` 的 `testRailPresentation()`：把原 K / M 档位断言换成完整数字档位——`35,048 → 35,048`、`6,330 → 6,330`、`1,234,567 → 1,234,567`、`999 → 999`、`1,729.7 → 1,729.7`、`0 → 0`、`nil → —`、`.nan → —`、stale 同样写全；三态文案、help 精确积分、脱敏（不含 token / 路径 / uid / nickname / avatar / email）与空快照兜底断言全部保留。
+- `Tests/MiniLayoutSnapshots.swift` 的竖条契约：新增 `railValueWidth == 72`、`railVideoValueWidth == 92` 常量断言，并用 `NSHostingView` 按真实字体实测 `33,974` / `6,330` / `1,234,567` 落进 92 pt 数值列且各留 ≥ 4 pt 余量、`小云雀` / `LibTV` 落进剩余 50 pt 名字预算；宽度 168、273 pt 高度、屏高容量与横条尺寸回归断言不变。
+- 新增 `verifyRailAccountValueContract()`：账户行数值断言 `1729.72 → 1,729.7`（WorkBuddy / WorkBuddy AI / 百度搭子三个 id 各一条，`120 → 120.0`、`12345.6 → 12,345.6`、stale 保留完整数字），并逐个单位字母断言不再出现 K / M / B / T / P；DeepSeek `18.4 → 18.4`、`123456.78 → 123,456.8`、千问办公 `1989.6`、Qoder CN `373.0`、Trae CN `576.9`、百分比 `15%` 逐字不变；反向守住横条回归——`formattedValue(isDense: true)` 仍给 `1.7K`；三态仍是 `失败 / 未配 / …`。宽度侧按 `Mini.value` 实测 `1,729.7` / `1989.6` / `373.0` / `96%` / `15%` 落进 72 pt 列各留 ≥ 4 pt、`¥` 前缀与数字同列 48 pt，并对 `BalanceProvider.allCases` 全部 11 个账户名断言 `宽度 + 4 ≤ 70 pt 名字预算`。
+- `zsh scripts/check-ui-style.sh` 通过；安装包二进制 `--self-test` 通过；安装后 `energyctl status` 读回 `form=rail`、`frame` 168×273、真实截图核对视频两行与 WorkBuddy 都是完整数字，整条竖条无 K / M 后缀。
+
+### 版本与安装
+
+- `Resources/Info.plist` → `1.5.18` / `106`（105 是本候选内「先只改视频两行」的中间安装，账户行的 `1.7K` 仍在，故同一候选补到 106，不另起 1.5.19）；`README.md`、`CHANGELOG.md`、`docs/使用说明.md`、`docs/UI设计规范.md` 的竖条数值口径改为完整数字，历史版本记录未改。
+- 装前把 1.5.17 / 104 整包备份到 `qa/install-backup-2026-11-16-v1.5.17/`，`scripts/install-app.sh` 装到 `~/Applications/算力环.app` 并启动。
+- 未 commit、未 push、未打 tag。
+- 已知遗留：`scripts/test-mini-layout.sh` 的横条列宽像素对齐失败（`Account column width must stay fixed in full`）与上一轮相同，本轮未修；`docs/CLI.md` 竖条条目里的公式仍是加视频区之前的旧写法，本轮未改。
+
+## 已本机安装（2026-11-15）· 贴边竖条加入固定「视频算力」区（v1.5.17 · 第 104 版）
+
+需求：竖条（`form=rail`，宽 168 pt）此前刻意排除视频平台，LibTV 与小云雀的积分只能在总览页看到。本轮把这两个平台的积分固定排进竖条的账户行之后、DeepSeek 省钱灯行之前，点任意一行打开总览（视频卡就在页面顶部）。只改 rail 的排布，数据仍是总览那份只读快照。
+
+### 行为
+
+- 竖条新增 16 pt 标题行（`play.rectangle` + 「视频算力」 + 右侧箭头）与每平台一行 26 pt，顺序固定 LibTV、小云雀；数值列仍用 `railValueWidth = 56` 的固定预算。
+- 积分按 K / M 压缩：`35,048 → 35.0K`、`6,330 → 6.3K`，1,000 以下沿用 `VideoComputeText.points` 的分组写法（`999 → 999`）。新增纯函数 `VideoComputeText.compactPoints(_:)`；缺数值一律「—」，不填 0。
+- 三态沿用账户行那套规则：ok / stale 显示积分（stale 用次要色，help 与无障碍里写明「旧数据」），loading 显示「…」，failed 显示「失败」，unconfigured 显示「未配」。
+- 标题行与平台行点击都是 `store.activate(.page(.balance))`；help 文案含「视频算力」、精确积分、到期时间与下次 / 预计更新时间（缺字段就省略那一段），并说明「单击查看总览」。
+- 视频区固定显示，与 `compactBalanceReadings`、`autoHideInactiveAccounts`、`hiddenBalanceIDs`、使用建议排序完全无关，也不进账户显隐菜单；不新增 `EnergyPanelMode`，页签与横条（bar）形态一律不变。
+- 快照里还没有平台时用 `VideoPlatformReading.loading` 两条占位（`VideoComputeSnapshot.railReadings`），保证首帧窗口高度与内容一致；平台条数变化按实际数量渲染。
+
+### 布局
+
+- `EnergyPanelLayout` 新增 `railVideoHeaderHeight = 16`、`railVideoRowHeight = 26` 与 `railVideoHeight(_:)`；`railHeight(rows:videoRows:)`、`railSize(rows:videoRows:)`、`railRowCapacity(screenHeight:videoRows:)` 都带 `videoRows: 0` 默认值，旧签名逐位保持旧公式。
+- 新公式：`9 + 26 × 账户行 + (视频行数 > 0 ? 16 + 26 × 视频行 : 0) + 20 + 20`。屏高不够时先扣视频区再算账户行容量，视频区优先保留。
+- `EnergyStore` 新增 `railVideoReadings` / `railVideoRows`，控制器与视图共用这一个来源，避免窗口高度与内容不一致。
+- `EnergyPanelView` 的 `railRowCapacity` 闭包改为接收 `videoRows`；`EnergyPanelController` 的 `railSize()` / `railRowCapacity(videoRows:)` 传入 `store.railVideoRows`，并把 `store.$videoCompute` 合并进原来的账户观察者（`CombineLatest3`）：只有平台**行数**变化才 `resizeRail`，积分数值刷新不重排窗口；上边缘固定、贴边吸附与位置持久化逻辑不变。
+
+### 测试
+
+- `Tests/MiniLayoutSnapshots.swift`：rail 契约新增视频区断言——`railVideoHeight(2) = 68`、0–16 行的新公式逐位核对、默认参数等于旧公式、`railRowCapacity(900, videoRows: 2) = 30`、`(200, 2) = 3`、`(117, 2) = 1`、6 账户 + 2 视频行 = 273 pt、宽度仍 168。
+- 新增 `scripts/test-rail-video.sh`（走 `--rail-only` 入口）：既有的横条列宽断言 `Tests/MiniLayoutSnapshots.swift:178`「Account column width must stay fixed in full」用 `precondition` 中止进程，会让整包 mini-layout 跑不到后面的 rail 契约，所以本轮单独留一个可复现入口。该失败与本轮改动无关，未修改、未放宽阈值。
+- `Tests/VideoComputeTests.swift` 新增 `testRailPresentation()`：`compactPoints` 六个档位、短标题、三态文本、stale 标「旧数据」、缺数值不填 0、help 文案含精确积分与到期 / 预计更新且带推断来源标注、文案出口脱敏（路径与 `token=` 形状都不出现）、空快照兜底成两条 loading 占位且顺序固定。
+- `scripts/check-ui-style.sh` 通过：新行只用 `EnergyTypography.Mini.*` 与 `EnergyVisualStyle` 既有 token，没有新增字号或颜色。
+
+### 数据与隐私
+
+- 不新增任何网络请求：视频区只读 `store.videoCompute` 这份已有快照，`lastAttemptAt` / `generatedAt` 在展示期间不变；刷新节奏、`/video` 的 `schemaVersion: 2` 与字段全部原样。
+- 不输出 Cookie、token、uid、昵称、邮箱、本机绝对路径；help 与无障碍文本走 `VideoComputeText.sanitize`。
+- 不调用生成、购买、领取、加速、付费下载接口，不扣积分。
+
+### 版本与安装
+
+- `Resources/Info.plist` → `1.5.17` / `104`；`README.md`、`docs/使用说明.md`、`docs/UI设计规范.md` 同步竖条口径与布局公式。
+- `scripts/install-app.sh` 装到 `~/Applications/算力环.app`（装前把 1.5.16 / 103 整包备份到 `qa/install-backup-2026-11-15-v1.5.16/`），`energyctl status` 读回 `1.5.17 / 104`。
+- 未 commit、未 push、未打 tag；上一轮遗留而未接入的 `VideoComputeReminder.swift` / `ComputeReminderPanel.swift` 原样保留（仅随整包编译，无任何调用点）。
+
+## 已本机安装（2026-11-15）· 视频算力第二平台换成小云雀 + 到期 / 预计更新秒级倒计时（v1.5.16 · 第 103 版）
+
+现场问题：视频算力卡片的第二个平台原先读的是它本机缓存文件，字段不稳定、没有官方价目，积分与「还能生成多少分钟」都给不出来；同时卡片上的到期 / 更新日期只有整天粒度的文案，看不出还剩几小时几分钟。本轮按工单把它换成小云雀（`xyq.jianying.com`）官方只读接口，并把两个日期改成秒级倒计时。
+
+### 小云雀只读数据源（`XiaoyunqueVideoComputeClient.swift` + `XiaoyunqueVideoComputeParsing.swift`）
+
+- 登录态复用本机小云雀客户端的 Cookie 库（`~/Library/Application Support/小云雀/Cookies`，SQLite 表 `cookies`）。读取方式与豆包 / Cursor 同一套先例：把数据库连同 `-wal` / `-shm` 复制到临时目录，以 `SQLITE_OPEN_READONLY` 打开副本，`defer` 删除副本，**原库绝不写回**；只取 `host_key LIKE '%jianying.com%'` 的 `name` / `value` 两列拼 Cookie 头。会话用 `URLSession` ephemeral 配置，`httpShouldSetCookies = false`、`httpCookieStorage = nil`、`acceptHTTPCookiePolicy = .never`，Cookie 只在内存里活一次刷新，不落盘、不持久化、不共享。
+- uid、昵称、头像、邮箱、`account-profiles.json` 等账户字段一律不读、不解码、不输出；本机绝对路径、Cookie、token 也不进任何文案与 JSON（`VideoComputeModels.sanitize` 的凭据标记补了 `cookie=` / `sessionid=` 这类形状）。
+- 三个官方只读 POST，全部带同一组签名头，不调用生成 / 购买 / 领取 / 加速 / 付费下载接口，不扣积分：
+  - `/commerce/v1/benefits/user_credit` → `vip_credit` + `gift_credit` + `purchase_credit`（`ret` 里的数字可能是字符串，统一走 `number(in:)`），可用积分是三者之和；缺任一分量就判「未知」，不用 0 补齐。
+  - `/commerce/v3/resource/benefit_metadata` → `query_list` 四个 resource（`cc_biz_video_agent_seedance25_480p`、`cc_biz_video_agent_wan3_480p/720p/1080p`），解析 `data.metadata_list[].benefits_pay_strategy[]` 的 `benefit_type` + `credit_strategy.credit_pricing_info.credit_unit_price` 得每秒积分，再按 `6330 ÷ 单价 ÷ 60` 折算四档可生成分钟数；`credit_pricing_info` 嵌套或摊平在策略层都读得到，0 价与非法价不算价目。
+  - `/commerce/v1/benefits/user_credit_history`（`{"cursor":"","count":20,"need_with_hold":true}`）→ `data.records[]` 里的月度订阅发放（`history_type == 1` 且 `trade_source == "VIP_GIFT"` 且 `title` 含「订阅积分」且 `amount > 0`），下次更新 = 最新一笔 +1 自然月（Asia/Shanghai）。攒够两笔即停，最多 8 页、每页 20 条、页间 `sleep 0.25`；不足两笔只标「样本不足」，不给预计日期。
+- 签名头按官方算法现算：`sign = md5("9e2c|" + 路径末 7 字符 + "|7|5.8.0|" + epoch 秒 + "||11ac")` 小写十六进制，配 `appid` / `Appid` / `pf` / `appvr` / `entrance-from` / `sign-ver` / `tdid` / `device-time` / `Referer` / `Origin` / Chrome/140 UA；用 `CryptoKit.Insecure.MD5`，样例 `/commerce/v1/benefits/user_credit` + `1794649476` → `1d744880dc0be73cdc3b667dda89793b` 钉进回归。签名实现放在解析文件里（客户端文件链 SQLite，不参与 fixture 回归编译）。
+- 失败口径：HTTP 401 / 403 →「小云雀登录已失效，请重新登录」；`ret == 1014` →「小云雀服务忙，请稍后重试（ret=1014）」；本机没有 Cookie 库或没有 `jianying.com` Cookie → `unconfigured`「未检测到小云雀本机登录数据，请先在小云雀客户端登录」；库打不开 / 表结构不对 → `failed`「小云雀本机登录数据无法读取」。瞬时网络错误（超时、连接中断）退避 1.5 秒重试一次，业务失败不重试；积分接口失败才让整个平台 `failed`，价目或流水失败只把对应行写成「价目读取失败」/「更新日期未知」，读数照给。
+
+### 秒级倒计时（不改时钟、不加请求）
+
+- `VideoComputeCard` 自带一个 `TimelineView(.periodic(from: .now, by: 1))`，每秒只重算卡片内已有数据的字符串，不触发任何接口请求，也不动 `EnergyStore.clockTimer`（仍 15 秒）与视频监控的 5 分钟周期；因此 Mini 条、其他页面与 `energyctl` 的节奏完全没变。
+- 两个平台的倒计时行统一由 `timelineLines(_:now:)` 产出：LibTV 是「积分到期」+「额度更新」（官方 `nextResetTime`，不是推断值），小云雀是「预计更新」并带「按近两月发放推断」。时间格式 `yyyy-MM-dd HH:mm:ss`，倒数 `剩 X天 HH:MM:SS`，已过期显示「已过期 HH:MM:SS」，秒级走字。
+- 24 小时内（含已过期）用红、更远用橙，作为单色体系的两个刻意例外，新增 `EnergyVisualStyle.expiryUrgent` / `expiryApproaching` 两个 token（过 `check-ui-style.sh`），并且永远与文案同行、不只靠颜色表意；过期读数（stale）统一降为次要色，不再假装紧急。
+- 窄形态防裁切：报价行的模型名与分钟数改成 `lineLimit(2)` + `fixedSize(horizontal: false, vertical: true)`，420 pt 宽度下「Seedance 2.5 Draft 480P」不再被截成一行省略号。
+
+### 只读字段变化（schema 2，三条通道同源）
+
+- `energyctl video` / `GET /video` / MCP `get_video_compute` 的 `schemaVersion` 由 1 升到 2：平台 id `libtv` + `xiaoyunque`；报价 id 加平台前缀（`libtv-seedance-2.5-480p`、`xiaoyunque-seedance-2.5-draft-480p`、`xiaoyunque-wan-3.0-480p` 等），`modelID` 换成官方请求用的模型名（`star-video2.5-draft`、`Seedance_2.5_draft`、`wan3.0`），`resolution` 保留。
+- `balance` 新增 `nextUpdateAt` / `updateText` / `updateCountdownText` / `updateIsEstimated`，平台级同步这三项；`estimated` 为真时表格里必须出现「预计」。LibTV 的 `nextResetAt` 继续按官方值写 `nextUpdateAt` 且 `updateIsEstimated = false`。
+- 删掉 `localBalance` / `running` / `lastSyncedAt`：小云雀没有可对应的本机钱包，旧第二平台的 `*_running` / `local_usable_credits` 也一起退出，不再被任何字段或文案引用。`docs/API.md`、`docs/CLI.md` 的响应示例同步改写。
+- 视频平台仍然完全独立：不进 `BalanceProvider.allCases`、`allBalanceReadings` / `allQuotaReadings`、换号建议、`creditsIDs` / `QuotaSemantics`、Mini 紧凑栏；渲染只依赖 `store.videoCompute` 快照，不依赖 `clockNow` / `refreshInterval`。
+- 旧第二平台的客户端文件走可恢复路径移出编译：原 `Sources/CodexPetEnergy/` 下那份整文件 `mv` 到 `qa/removed-beef-tv-2026-11-15/`（未 `rm`，随时可取回）；全仓门禁 `grep -ri` 旧平台名在 `Sources` / `Tests` / `scripts` / `docs` / `Resources` / `README.md` / `CHANGELOG.md` 已为空（本文按工单要求也不出现该名称，只描述为「旧第二平台」）。
+
+### 现场修出来的真 bug：draft 价被标准档覆盖
+
+- 首次现场读取里，小云雀 Seedance 行给出 12 积分/秒（8.8 分钟），与官方页面上的 draft 档 9 积分/秒（11.7 分钟）不符，Wan 三档 7 / 14 / 33 全对。定位到价目索引的兜底太宽：旧 `priceKeys` 在「资源 + 权益类型」键落空后，会退去查**裸资源 id**，而 `benefit_metadata` 会在查询资源 `cc_biz_video_agent_seedance25_480p` 上返回唯一一条 12 积分的档位，于是标准档的价被安到了 draft 行——一个看着合理、实际错误的数字。
+- 修正为按精确度排序、宁缺勿滥：声明了 `benefitType` 的组合只认「资源 + 权益」→ 官方点名给这一行的资源 id（`ownResourceIDs`，draft 档是 `cc_biz_video_agent_seedance25_draft_480p`）→ 全表唯一的裸权益类型；**绝不退到查询用的裸资源 id**。没声明权益类型的组合（Wan 三档各只有一个价）才按资源 id 匹配。匹配不到就是 nil，行内显示「价目读取失败」，不拿别的档位的价凑数。
+- 回归新增三组断言：同资源只给别的档位价时 draft 行判失败（不出现 12）、draft 价挂在点名资源 id 上时按裸 id 取到 9、两套资源同时出现时四项仍是 9 / 7 / 14 / 33。修完现场复跑，小云雀四档读回 9 / 7 / 14 / 33 → 11.7 / 15.1 / 7.5 / 3.2，预计更新 2026-12-14 17:44:36。
+
+### 测试
+
+- `Tests/VideoComputeTests.swift` 重写为 16 组、224 条断言：小云雀积分三分量与缺分量、价目四种取值形态与 0 价、流水筛选与翻页游标、预计更新的 +1 自然月与「只有一笔 / 没有发放记录」两种未知、签名样例与规范串逐字钉死、四档分钟数、倒计时四种文案、schema 2 与递归脱敏、LibTV 原有口径与 5 秒样本折算、目录与 loading 顺序。`scripts/test-video-compute.sh` 的编译清单换成解析文件（不链 SQLite）。
+- `ReadOnlyTransportSelfTest.swift` 视频段换成 LibTV + 小云雀 fixture，断言数由上一轮的 75 条增至 86 条（`grep -o "expect(" | wc -l` 实测；上一轮条目里的 75 条是当时计数，不改写历史）：平台 id 顺序 `["libtv","xiaoyunque"]`、LibTV 35,336 与小云雀 6,330 积分、`updateIsEstimated == true`、`nextUpdateAt == 1797241476`、小云雀 `state == ok`、脱敏后无凭据与本机路径（四档单价与分钟数的换算断言在 `Tests/VideoComputeTests.swift`）。
+- `scripts/test-api.sh` / `scripts/test-mcp.sh` 视频段按 schema 2 核对：`["libtv","xiaoyunque"]`、不再出现 `localBalance` / `running`、`ok` 平台必须有积分、`loading` / `unconfigured` / `failed` 不许伪造积分、`balance` 必带 `nextUpdateAt` / `updateText` / `updateIsEstimated` / `updateCountdownText`；泄漏标记补 `usertoken` / `nickname` / `avatar` / `uid=` / `sessionid=`。
+
+### 文档与版本
+
+- `README.md`：功能节的「视频算力」条目、数据来源、隐私段重写为 LibTV + 小云雀只读口径；当前运行版本、版本链与更新日志表格加 v1.5.16 / 103 / 2026-11-15。`docs/使用说明.md` 同步。
+- `docs/API.md` / `docs/CLI.md`：视频字段表、示例响应、`schemaVersion: 2` 与「预计」标注说明；`Resources/Info.plist` → `1.5.16` / `103`。
+
+### 验证
+
+- `zsh scripts/test-video-compute.sh` → `Video compute tests passed`（16 组、224 条）。
+- `CODEX_PET_ENERGY_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk scripts/build-app.sh` → `build exit=0`；安装包内 `--self-test` 通过；`zsh scripts/check-ui-style.sh` 通过。
+- `scripts/install-app.sh` 装到 `~/Applications/算力环.app`（装前把 1.5.15 / 102 备份到 `qa/install-backup-2026-11-15-v1.5.15`），`energyctl status` 读回 `1.5.16 / 103 / 2026-11-15`。
+- `./scripts/energyctl video` 现场：LibTV `ok` 35,336 积分、29.4 / 147.2 / 73.6 / 36.8 分钟、到期 2026-11-19 23:59:59；小云雀 `ok` 6,330 积分、11.7 / 15.1 / 7.5 / 3.2 分钟、预计更新 2026-12-14 17:44:36（`updateIsEstimated: true`）；倒计时逐秒走字，卡片本身不产生新请求。原始响应与证据见 `qa/video-compute-xiaoyunque-2026-11-15/`。
+
+### 已知限制
+
+- 未 commit / push / 打 tag；视频平台仍只在本机 release 安装，未公开发布。
+- 「下次更新」是按近两笔订阅发放 +1 自然月推断，卡片与 JSON 都标「预计」，不代表小云雀官方承诺；发放记录不足两笔时只显示「更新日期未知」。
+- 分钟数按每秒积分单价折算，不含参考视频 / 音频等附加消耗；价目缺字段时该行显示「价目读取失败」，不给近似值。
+- 小云雀未安装或未登录时整个平台判 `unconfigured`，只影响视频卡片这一块；Cookie 库被独占锁定或结构变化时报「无法读取」而不是猜值。
+- 逐秒刷新只重算已缓存快照的文本；到 5 分钟周期才重新取数，因此倒计时显示的是「按上次读数的时刻倒数」，与官方页面可能有秒级偏差。
+- 本轮只动视频算力相关面、Mini 条与账户页的既有行为未改；界面尺寸仍按现有六档缩放，420 pt 下报价行按两行换行处理。
+
+## 已本机安装（2026-11-14）· 额度语义四类分开、跨账户调度修正与只读本机接口（v1.5.15 · 第 102 版）
+
+现场问题：`energyctl status` 与 Mini 建议把 DeepSeek（余额 ¥18.37）当成「已用 0% / 余量 100%」的账户推荐为「建议改用」的备选，而同一份 `levels` 又把它标成「偏紧」；Qoder（1,661 积分）、Trae（1,750.7 积分）同理。根因在 `headroom` 只按各账户「最紧窗口的已用百分比」排序，而余额与积分账户没有窗口，`windows: []` 天然留下 0，于是永远排在最宽松的一端。第二个根因：节奏（pace）判断写死 5 小时窗口，7 天周额度被按 5 小时折算，「5 小时窗口正常耗尽」也会触发「换账户」建议。
+
+### 口径修正（不改视觉、不改账户列表、不新增账户）
+
+- 新增 `QuotaSemantics.swift`：账户额度语义分四类 `percentWindow` / `cashBalance` / `credits` / `unavailable`，登记表按 id 命中（`cashBalanceIDs` = deepseek；`creditsIDs` = workbuddy / workbuddyintl / dumate / qwenwork / qoder / trae），命中不了再按数据形态兜底，绝不默认成「已用 0%」。豆包的 `INC-` 活动赠送池与 `ENT-` 企业池是独立池子，不代表个人配额，不进节奏判断与跨账户比较。
+- `QuotaForecast.swift`：`QuotaMetric` 四类分别建模，`isCrossAccountComparable` 只有 `.windows` 为 true；`headroom` 与 `constraints` 的候选池只收百分比窗口账户，余额 / 积分 / 未配置账户从数据层面就选不出来。`constrainedRemaining` / `alternativeRemaining` 取自真正触发建议的那个窗口，并同时给出 `constrainedWindowKey` / `alternativeWindowKey` / `reason`，读到的数字与文案说的是同一件事。
+- 切换门槛：只有长窗口（≥ 24 小时，`QuotaForecastConfig.longWindowMinimum`）之间才允许跨账户切换，且要求备选余量 ≥ 40%、优势 ≥ 30 个百分点、备选账户没有「重置前耗尽」的预测；短窗口（5 小时这类）耗尽只产生 `allowsCrossAccountSwitch == false` 的「等这个窗口重置」约束，不再推你去换账户。
+- 窗口真实长度：`BalanceWindowReading.durationMins`（来源给的分钟数）优先，其次按标题解析（「近 7 天」→ 604800、「每周额度」→ 7 天、「每月额度」→ 30 天、「5 小时额度」→ 18000、「当前时段」不再被误当 5 小时），都推不出来返回 nil 并明确显示「窗口长度未知」。pace 用这个长度算已流逝比例，7 天窗口与 2 天窗口的同样用量会给出相反结论（回归里有这一对断言）。
+- 余额账户：`BalanceHistoryStore` 落盘 `balance-history.json`（只含时间、数值、币种，730 天保留），`QuotaForecastEngine.balanceRunway` 按最小二乘给 `dailyBurn` / `runwayDays` / `sampleCount`；样本不足、跨度太短、斜率非正、读数过期、结果不为正等各给明确的 `unavailableReason`，此时只写「消耗速度无法估算」，**永远不换算成百分比余量**。文案由 `QuotaSemantics.balanceText` 统一产出，详情面板与 advisor 同一句。
+- 积分账户：只给 `amount` / `valueText` / `cycleText`（至某日的计费周期），不参与调度、不显示百分比。
+- 失败 / 未配置 / 已过期读数：不产生预测、不参与调度、不触发告警；`QuotaForecastUnavailable` 给机器可读原因（`noSamples` / `notConfigured` / `readFailed` / `staleReading` / `noComparableQuota`），UI 与 JSON 都渲染原因而不是 0。`UsageInsightsController` 采样时同样拒绝乱序与非法值写入余额序列。
+- `UsageAdvisor`：`headline` / `recommended` 与 `levels` 严格一致——备选账户的 level 不是「充裕」就不输出「建议改用 X」；样本不足时退回原静态规则的行为保持不变。Mini 条、总览页、趋势页共用这套口径，只改了数字来源与文案，没动布局与配色。
+
+### 只读通道（CLI / HTTP API / MCP 三条同源）
+
+- `ReadOnlyPayloads.swift`（新增）：三条通道共用的响应构造器，字段只在这里定义一次，不会出现「面板显示 A、脚本读到 B」。统一 `ok` / `schemaVersion: 1` / `generatedAt` 信封；`text()` 截断到 200 字符并把本机路径、凭据形状的内容换成占位符；`redactedText()` 是导出正文专用的「只脱敏、不截断」口子，`archiveText()` / `archiveBody()` 负责按格式补回 CSV 的 UTF-8 BOM；`sanitized()` 递归清洗整份响应并丢掉 `token` / `api_key` / `cookie` / `authorization` / `prompt` / `command_line` 等字段名。
+- `energyctl advise` / `quota` / `forecast` / `days [1..730]` / `usage json|csv`（新增只读命令）：`advise` 给 `recommended`（无建议时 `null`）+ 机器可读 `reason`（`ok` / `no-readings` / `readings-unavailable` / `readings-stale` / `no-recommendation`）+ `headroom` / `constraint` / `waitHint` / `levels` / `accounts`；`days` 只有聚合数字；`usage` 把归档正文放进响应、不写文件。参数校验与 `export` 一样严格，非法输入退出码 1。
+- `energyctl status` 向后兼容：`insights` 新增 `advice`（`advise` 的精简版，去掉 `accounts` 明细）、`comparableAccountCount`，`headroom` 增加窗口 key 与 `reason`；已有字段一个都没删、没改语义。
+- `energyctl api start|stop|status`（新增，`LocalAPIServer.swift`）：起停一个由 CLI 拉起的 detached 只读 HTTP 桥（`--api-serve`）。只绑 `127.0.0.1:19849`（地址写死在代码里，避开 ClaudeBar 的 19848），只接受 GET/HEAD，其它方法 405 + `Allow: GET, HEAD`，未知路径 404，`days` 非法 400，恶意请求行 400；算力环未运行时含 `/health` 在内一律 503 并带说明，不给本地猜测值。端点：`/health`、`/status`、`/advice`、`/quota`、`/forecast`、`/usage/days?days=30`、`/export/usage.json`、`/export/usage.csv`（后两个回归档正文本体，CSV 保留 UTF-8 BOM）。**默认关闭，不注册 launchd、不做后台常驻、不随应用启动**；pid / `api.json` / `api.log` 写在 `~/Library/Caches/CodexPetEnergy/api/`（目录 0700、文件 0600），`api stop` 与退出清理，状态文件被外部删除时看门狗让桥自行退出，不留孤儿监听。
+- `energyctl mcp` / `CodexPetEnergy --mcp`（新增，`MCPStdioServer.swift`）：JSON-RPC 2.0 over stdio，stdout 只走协议消息、日志一律写 stderr；支持 `initialize`（协议版本 `2024-11-05`、serverInfo `compute-ring`、instructions 声明只读）、`ping`、`tools/list`、`tools/call`，通知不回响应。六个只读工具 `get_status` / `get_advice` / `get_quota` / `get_forecast` / `get_usage_days` / `export_usage`，与只读 socket 命令一一对应，没有任何改状态的工具；`inputSchema` 全部 `type: object` + `additionalProperties: false`，`days` 公布 1..730、`format` 只列 json/csv；参数非法 `-32602`，未知方法 `-32601` 并带 `data.hint`，非法 JSON `-32700`；算力环未运行时结果是 `isError: true` + 「算力环未运行，请先打开应用」；每个工具返回 `content:[{type:"text",text:JSON}]` 并尽量带 `structuredContent`。
+- `api` / `mcp` 是进程级命令，绝不进 socket 请求表（否则远端脚本能让应用替它拉起服务）；`ControlSelfTest` 盯住这一点。
+
+### 测试
+
+- 新增 `Tests/QuotaSemanticsTests.swift` + `scripts/test-quota-semantics.sh`（纯 Foundation，9 个分组、110 余条断言调用）：账户分类与登记门槛、窗口长度推导、四类 metric 分类、余额估算的七种不可用与两种可用、余额采样规则（乱序拒绝、同刻覆盖、NaN 丢弃）、pace 按真实长度给出相反结论、可比池（余额 / 积分 / 未配置绝不进 `headroom`，DeepSeek 与 Qoder 单独构造时 `headroom == nil`）、约束排序与 key 引用、不可用原因文案。
+- 新增 `ReadOnlyTransportSelfTest.swift`（挂在 `--self-test`，75 条断言）：HTTP 请求行解析（含尾斜杠、百分号编码、恶意请求行拒绝）、路由表（`/advice→advise`、CSV 走正文、days 默认 30 与越界拒绝、写操作根本不在表里、端口 19849 与只绑回环、8 个端点与无重复路径）、用真实 `UsageInsightsController` 跑出的 advise / quota / forecast / days 字段（含「余额账户不得被推荐」「`runwayDays` 样本不足时为 null」「周窗口报 7 天而不是 5 小时」）、脱敏与 JSON 线格式一致性（无建议时 `recommended` / `headroom` 是真 null；导出正文只脱敏不截断、CSV 的 BOM 按格式补回且不重复补）、MCP 工具表恰好等于只读集合。
+- `ControlSelfTest.swift`：新增只读命令的 CLI 解析、IPC 独立校验（`days` 范围与 `usage` 格式在 socket 侧再校验一次）、非法参数拒绝清单、`api` / `mcp` 不得是 socket 命令、help 文本必须包含 `advise` / `api start|stop|status` / `mcp` 与 `127.0.0.1:19849`。
+- 新增 `scripts/test-api.sh`（端到端，本轮现场跑 85 项检查）与 `scripts/test-mcp.sh`（58 项检查）：503 / 405 + `Allow` / 404 / 400 / 恶意请求行 / `lsof` 只回环 / 文件权限 0600 / `launchctl` 干净 / 状态目录被删后孤儿自愈 / `stop` 清理 / help 文本 / 与 CLI 同源比对 / CSV BOM / 导出正文逐字节比对 / 泄漏扫描（authorization、cookie、api_key、`/Users/`、`/Volumes/`）；MCP 侧核对全 transcript 的 jsonrpc 版本、initialize 字段、六个工具名、错误码、`structuredContent` 与 text 一致、响应条数与带 id 请求数一致、stderr 不含协议消息且只有一层 `mcp: ` 前缀。端口向系统现要空闲口，不撞 19849；应用未运行或版本不支持 `advise` 时在线段按 SKIP 不计失败（本轮装上 102 版后两段都是真跑，没有 SKIP）。
+- `ReadOnlyPayloads.swift` 里三处 `x.field as Any ?? NSNull()` 改为 `x.field.map { … as Any } ?? NSNull()`：前者会把 Optional 装箱，`is NSNull` 判断在内存里不成立，序列化后也变成缺字段。`LocalAPIServer` 的 `pid` 同理。
+- `.github/workflows/ci.yml`：`test-quota-semantics.sh` 加入源码回归步骤，新增「Read-only transport end-to-end tests」步骤跑 `test-api.sh` 与 `test-mcp.sh`。
+
+### 文档与版本
+
+- 新增 `docs/API.md`：三条通道的共同边界、开关与状态文件、端点表与字段、四类额度语义的读法、`reason` 取值、curl / `lsof` 验证命令、MCP 工具表与 Codex / Qoder 配置示例、给 AI 客户端的用法建议。
+- `docs/CLI.md`：命令列表补 `advise` / `quota` / `forecast` / `days` / `usage` / `api` / `mcp`；新增「只读数据命令」「本地只读 HTTP API」「MCP（stdio）」三节；`status` 的 `insights` 字段说明更新；开头与 socket 段落改为如实说明「CLI 本身不开端口，`api` 需显式开启」。
+- `docs/隐私与数据.md`：新增「本机只读接口（CLI / HTTP API / MCP）」章节（只绑回环、默认关闭、不常驻、不新增采集、递归脱敏、无写操作、同机边界）；归档清单补 `balance-history.json`，新增控制 socket 与 `api/` 状态目录（`api.pid` / `api.json` / `api.log`）的权限与清理说明。
+- `README.md`：功能节重写「使用建议」为四类额度语义口径、新增「只读本机接口」条目；隐私节补只读接口段落；版本链、当前运行版本与更新日志表格加 v1.5.15 / 102 / 2026-11-14。`docs/使用说明.md` 与 `docs/API.md` / `docs/CLI.md` 的版本号和链接同步。
+- `Resources/Info.plist`：`1.5.14 / 101` → `1.5.15 / 102`。
+
+### 回归测试与现场验证改出来的真 bug
+
+- `QuotaSemantics.accountClass` 判余额账户可用性的那行写成 `numericValue.flatMap { $0.isFinite && $0 > 0 } != nil`：`flatMap` 传回的是 `Bool?`，只要 `numericValue` 非空结果就永远 `!= nil`，于是 **-2 元、NaN 的读数也被当成可用余额账户**，一路渲染成「余额 ¥-2.00」。改成显式 `guard let amount …, amount.isFinite, amount >= 0`；负数 / NaN / 缺值归入不可用并给原因，**0 仍然是真实余额**（花完了），不降级成未配置。
+- `QuotaForecastEngine.appendBalance` 在「同一时刻重复采样」分支里先就地覆盖、后面又无条件 `append`，**同一条样本被写成两条**，余额序列出现零跨度重复点，直接拉低 `dailyBurn` 的可信度。改成覆盖与追加二选一。
+- 这两处分别由 `quota-semantics` 的「a negative balance reading is not a usable quota」和「a re-stamp of the same instant replaces the sample」抓出来；修完新增了两条锁定断言（NaN 不可用、0 元仍是余额账户）。
+- **导出正文被 200 字符上限截断**（现场 `curl /export/usage.csv` 才发现，回归脚本装上本轮构建前一直按 SKIP 跳过）：`ReadOnlyPayloads.text()` 给展示文案设计的截断同样套在了 `content` 上，`/export/usage.json` 返回一段带「…」的不完整 JSON、`/export/usage.csv` 只剩两行，MCP 的 `export_usage` 一样。新增 `redactedText()`（只脱敏、不截断），HTTP 与 MCP 的导出通道都改走它；`test-api.sh` / `test-mcp.sh` 补上「与 CLI 逐字节一致」的比对，截断以后再也不可能悄悄过去。
+- **CSV 的 UTF-8 BOM 被 JSON 解析器吃掉**：Foundation 的 `JSONSerialization` 把字符串值开头的 `U+FEFF` 当空白丢弃（Python 的解析器不会），所以即使不截断，HTTP / MCP 拿到的 CSV 也比 `energyctl usage csv` 少三个字节。改为由传输层按格式补回（`archiveText` / `archiveBody`：`csv` 补 BOM、`json` 不动，已有 BOM 不重复补）。
+- `energyctl api status` 的 `appRunning`：桥没在监听时探测必然失败，旧代码把「探不到」写成 `false`，脚本会据此误判「算力环没运行」并去催用户开应用。现在探测不到时给 `null`（未知），只有桥在监听时才给 `true` / `false`；顺带把重复的两次 `/health` 探测合成一次。
+- `/health` 的 `buildDate` 返回 Unix 秒，而 `/status`、`energyctl status` 与标题栏都是 `yyyy-MM-dd` 文本——同一个字段名两种格式。改为统一 `buildDateText`，回归里盯住格式。
+- `energyctl mcp` 的 stderr 日志前缀重复（`mcp: mcp: stdin closed`）：`log()` 已经加了 `mcp: `，四条消息文本里又各带一遍。去掉消息内的前缀，`test-mcp.sh` 加断言「stderr 每行只有一层 `mcp: `」。
+
+### 已知限制
+
+- **窗口长度未知就不参与跨账户切换**：来源没给分钟数、标题也推不出长度时（例如某些账户的「当前时段」），该窗口只显示「窗口长度未知」，不给 pace 结论、不作为切换建议的两侧。这是「宁可不建议，也不给假的 100% 余量」的取舍。
+- **余额可用天数需要历史样本**：`balance-history.json` 从本轮才开始写，覆盖安装后的头几次读取会显示「样本不足」，需要积累两天以上余额采样才出「日均消耗 / 约几天」。
+- **只读桥不随应用启停**：`api start` 之后即使算力环退出，桥仍监听 19849 并持续返回 503；不需要时请 `energyctl api stop`。同机同用户的其它进程都能访问该回环端口，这是本机服务的固有边界，不提供鉴权。
+- **`/status` 与 `get_status` 代理应用自己的 status 命令**：字段随应用版本演进，`schemaVersion` 只固定信封；脚本要稳定字段请优先读 `/advice` / `/quota` / `/forecast`。
+- **MCP 无鉴权、无会话**：谁能启动这个二进制谁就能读；因此工具表严格只读，且所有响应过同一道脱敏。
+- 本轮不做：系统额度告警通知、每日安全用量、7 天重置时间轴、项目 30 天账本、待命自恢复、模型榜交叉标记、专注 × 用量复盘（属后续批次）；UI 视觉、账户列表、预测算法本身未改；未 commit / push / 打 tag。
+
+## 已本机安装（2026-11-08）· Mini 优惠行改为 DeepSeek 峰谷秒级倒计时（v1.5.14 · 第 101 版）
+
+> 用户需求原文：「优惠那里改成deepseek，倒计时谷时 … 设计不用学习，ui我们自己设计，我要一个倒计时」。即把 Mini 条原来那条「最多两条强模型优惠」的静态文案，换成 **DeepSeek 当前时段（谷时 / 峰时）+ 距下次峰谷切换的秒级倒计时**；并明确不照搬参考图的卡片 / 徽章视觉，沿用项目自己的单色 Mini 条规范。本轮已 `build-app.sh`（release）+ `install-app.sh` 覆盖安装到 `~/Applications/算力环.app`，`Resources/Info.plist` 为 `1.5.14 / 101`、构建日期 `2026-11-08`；安装包二进制 SHA256 `41eebf13…a001`，`codesign --verify --deep --strict` 通过。回滚副本：`qa/install-backup-2026-11-08-v1.5.12/`（`1.5.12 / 99`）。
+>
+> 版本号说明：同一轮里先出的是 `1.5.13 / 100`（倒计时上线，竖条已验收）；随后在横条形态验收时发现 `.compact` 档把「谷时」两个字丢了、只剩灯点 + 时间，与用户「倒计时谷时」的要求不符，于是改完 `.compact` 排版再升为 `1.5.14 / 101` 重新安装。`1.5.13` 只在本机存活了几分钟，特此留痕以便对照。
+
+- 数据口径（新增 `PricingPeriodCountdown.swift`，横条与竖条共用）：`quote(in:)` 只取 `snapshot.deepSeekQuote`，即 `PricingEngine.flashID` 那一条。**不取 `snapshot.nextTransition`**——后者是所有渠道 quote 里的全局最早变价，会被其他渠道的折扣开始时刻抢占，与 DeepSeek 峰谷切换不是同一件事。`periodTitle` 映射 `.offPeak → 谷时`、`.peak → 峰时`、`.flat → 常态价`、无数据 → `价格待更新`。
+- 倒计时格式（`PricingFormatting.preciseCountdownText(until:now:)`）：固定 8 位 `HH:MM:SS`，小时跨天累计不封顶（周日晚到周一 09:00 会显示 `16:40:58` 这种量级），目标已过一律归零而不出负数，等 `EnergyStore.tick` 重算 snapshot 给出下一个切换点。没有下一次变价时用等宽占位 `--:--:--`，避免布局跳动。
+- 刷新机制：两处都用 `TimelineView(.periodic(from: .now, by: 1))` 只局部重绘时间文案，**不发布每秒的 Store 状态**，与 `CompactCountdownButton`（雷达预告）、`CompactFocusButton`（专注秒数）同一模式。
+- 横条（`CompactPricingButton`，重写）：`.full` 为「灯点 + DeepSeek + 谷时 + HH:MM:SS + chevron」；`.compact` 为「灯点 + 谷时 + HH:MM:SS」（省掉 DeepSeek 名称、**保留时段标签**，这是第 101 版修正的点）；`.icon` 只留灯点。时间始终 `monospacedDigit` + `layoutPriority(1)`，被压缩时先缩字号再考虑截断。
+- 竖条（`SideRailView.swift` 的 `RailPricingRow`，重写）：贴边竖条里这一行独占 20 pt，同样是「灯点 + DeepSeek + 谷时 + HH:MM:SS」，与横条共用 `PricingPeriodCountdown`，避免两处文案和颜色漂移。
+- 颜色与文字角色：谷时沿用价格灯的绿色语义（`EnergyVisualStyle.pricingGreen`），峰时与缺数据回归中性 `.secondary`；文字全部走 `EnergyTypography.Mini` 既有角色（`caption` 9.5 / `label` 9.5 / `signal` 11 bold rounded），没有引入新字号或新色相。`docs/UI设计规范.md` 已把「Mini 行的 DeepSeek 谷时标签与倒计时灯点」显式写进省钱灯的颜色例外范围。
+- 其它接线：`PricingSnapshot.deepSeekQuote` 派生属性；`EnergyPanelController` 的「在 Mini 条显示省钱灯」菜单 tooltip 改为「DeepSeek 当前谷时/峰时与距下次变价的秒级倒计时」；`PricingSelfTest` 新增 7 条断言（秒级格式、跨天累计、到点归零、过期不为负、只认 DeepSeek Flash、目标为周一 09:00、周五晚判为谷时）。
+- 验证：`check-ui-style.sh` PASS；整包 `swift build` debug 构建通过；`test-mini-layout.sh` / `test-dashboard-layout.sh` 快照无 FAIL；`--self-test` PASS。
+- 现场验证（2026-11-08 17:58，周日，上海时间）：`energyctl status` 返回 `version 1.5.14`、`build 101`、`buildDate 2026-11-08`、`form rail`、`frame 168×179`。真实屏幕截取（`screencapture -R`，非 snapshot）确认竖条优惠行渲染为 `● DeepSeek 谷时 15:01:38`，绿色时段标签与 8 位数字完整无截断；间隔 14 秒二次截图为 `15:01:24`，恰好递减 14 秒，且 `17:58:36 + 15:01:24 = 周一 09:00:00`，与 DeepSeek 工作日 09:00 转峰时的规则一致。
+- 已知限制：`energyctl snapshot` 仍然不能用来验收详情页与形态切换后的内容——切回 compact 后立刻 snapshot，渲染出来的还是上一页（价格详情）的残留 contentView，只是被裁进 168×179 的画布。这类验收改用真实屏幕截取。
+- 边界与未做：倒计时完全由本机时钟驱动，不联网、不依赖价格表刷新；只覆盖 DeepSeek 一条，其它渠道的免费时段与折扣仍在详情页，Mini 行不再挤占推荐位；`status` 的 JSON 里没有单独的 pricing 字段，验证时段需要读窗口或详情页。
+
+## 已本机安装（2026-11-08）· GitHub 同类项目竞品数据能力接入（v1.5.12 · 第 99 版）
+
+> 本轮已运行 `scripts/build-app.sh`（release）+ `scripts/install-app.sh` 覆盖安装到 `~/Applications/算力环.app` 并启动。`Resources/Info.plist` 升到 `1.5.12 / 99`、构建日期 `2026-11-08`（沿用项目惯例：每次本地构建递增构建号，避免「版本号相同、内容不同」无法分辨）。旧包已 copy-only 备份到 `qa/install-backup-2026-11-08/算力环.app`（`1.5.11 / 98`，SHA256 `4c3a40bb…3466`）。安装包二进制 SHA256 `75424d9c4e87575a008e9196ab8eda71cb09fda0248002bbdf5a9f7505e634d0`，`codesign --verify --deep --strict` 通过，包内 `--self-test` PASS。完整调研报告见 `reports/竞品分析与优化清单-2026-11-08.md`。
+
+- 调研与下载：用 GitHub REST API 定量检索 14 个同赛道仓库，完整下载 7 个「数据维度比我们强」的项目到被 gitignore 的 `qa/reference-repos/`（344 MB）：CodexBar（23,052★）、ccusage（19,355★）、codeburn（11,723★）、Claude-Code-Usage-Monitor（8,796★）、token-monitor（3,586★）、ClaudeBar（1,573★）、quotabar（54★）。「看数据最好哪些」分两口径：热度 CodexBar > ccusage > codeburn > Claude-Code-Usage-Monitor > token-monitor；数据能力 token-monitor > codeburn > CodexBar > ccusage > quotabar。核心差距：我们只有当日累计（跨天清零），无历史 / 成本接线 / 耗尽预测 / 阈值告警 / 导出。
+- 第一阶段（纯 Foundation 内核，全部新增文件）：`UsageHistory.swift`（每日归档、成本函数、JSON/CSV 导出）、`QuotaForecast.swift`（最小二乘耗尽 ETA、pace、阈值告警、headroom）、`UsageInsightsSelfTest.swift`（60+ 断言）、`Tests/UsageInsightsTests.swift`、`scripts/test-usage-insights.sh`；`SelfTest.swift` 加挂接。
+- 第二阶段（用户「继续」后真正接入运行中的应用）：
+  - `UsageInsightsController.swift` + `UsageInsightsModels.swift`：把瞬时 `BalanceReading` 与项目 Token 转成时序样本、预测、告警、调度建议与本机归档；`QuotaHistoryStore` 落盘，重启后预测序列可继续。
+  - `EnergyStore.swift`：新增 `insights` 发布状态，`applyBalance` / `applyProjects` / `tick` 后采样，`compactAdvice` / `balanceAdvice` 改走动态建议，新增 `exportInsights(_:)`；自检与快照模式不写用户目录。
+  - `UsageAdvisor.swift`：保留旧 `advise(readings:now:)` 作 fallback，新增 `advise(readings:now:insights:)`；把原来写死的「doubao +12 / codex +8 / 其他 +4」偏好分抵消，改为预测驱动的动态加减分（重置前耗尽 −25、可用到重置 +8、余量备选 +35、受限账户 −10）。
+  - 新增一级页签「趋势」：`EnergyPanelMode` / `DashboardTab` / `EnergyRefreshRequest` / `EnergyDashboardView` 补齐分支，新增 `TrendsDetailPanel.swift`（30 日柱图、预测、headroom、告警、导出按钮、成本未启用说明）。趋势页读本机归档，**不触发任何网络刷新**。
+  - CLI：`EnergyCLI.swift` 支持 `show trends` 与 `export json|csv`；`EnergyPanelController.swift` 执行导出并在 `status` 增加 `insights`（`generatedAt` / `dayCount` / `todayTokens` / `forecastCount` / `beforeResetCount` / `headroom` / `recentAlerts`），结果增加 `exportPath` / `exportFormat`。
+  - 回归：`InsightsControllerSelfTest.swift`（读数→时序→预测→归档落盘→重启恢复→失败读数→动态建议）；`ControlSelfTest.swift` 增加 CLI 路由与页签断言；`Tests/DashboardSnapshots.swift` 加入 `.trends`；`scripts/test-balance.sh` 补齐 `UsageHistory.swift` / `QuotaForecast.swift` / `UsageInsightsModels.swift` 三个编译输入；`.github/workflows/ci.yml` 登记 `test-usage-insights.sh`。
+- 设计取舍（有上游源码依据）：上海本地日键、同 key 覆盖而非累加、失败 / stale 读数不进预测 / 调度 / 告警、不可用返回 `unknown(reason)` 而非 0、未定价返回 `nil` 而非 ¥0.00、成本价格由调用方注入避免编造单价、导出类型签名不含 devices / 凭据 / 路径。
+- 验证：仓库 **15 个回归 / 样式脚本全部跑通**（`test-usage-insights` / `test-balance` / `test-rpc` / `test-reliability`（47 项）/ `test-project-usage` / `check-ui-style` / `test-mini-layout` / `test-dashboard-layout`（含 8 张趋势页快照）/ `test-account-ranking` / `test-focus-timer` / `test-grok-bot` / `test-grok-reset` / `test-mini-interaction` / `test-model-leaderboard` / `test-display-sleep-command`）。唯一例外是 `test-mini-interaction` 的 5 条「真实空格键」在无头夹具中拿不到键盘焦点，标为 `UNVERIFIED`（该脚本 24 PASS / 0 FAIL / 5 UNVERIFIED，退出码 0），属环境限制而非回归失败。整包 `swift build -c debug`（SDK 26.5、独立 scratch / module cache、`--disable-sandbox`）Build complete（19.93 s）；`CodexPetEnergy --self-test` PASS。
+- 现场验证（2026-11-08 14:44，上海时间）：启动后 `energyctl status` 返回 `version 1.5.12` / `build 99` / `buildDate 2026-11-08`，`mode compact` / `form rail` / `visible true`；`show trends` 切换到趋势页成功，`export json` 返回 `exportPath ~/Library/Application Support/CodexPetEnergy/usage-export.json`。真实运行数分钟后 `insights` 已产出 `dayCount 1`、`todayTokens 161,200,599`、`forecastCount 3` 与一条 headroom（Grok Bot 剩 2% → DeepSeek 剩 100%），证明采样、归档、预测与调度链路在正式包里实际生效。本机目录已生成 `usage-history.json`、`quota-history.json`、`usage-export.json`。`snapshot` 仍只输出 compact 竖条视图（CLI 层已知限制，不影响窗口实际显示）。
+- 边界与未做：成本估算未启用（见趋势页说明）；阈值告警目前只在趋势页与 `status.insights` 呈现，未接 `UNUserNotificationCenter` 系统通知；未做 provider 声明式插件化、WidgetKit、多设备同步、本地 HTTP / MCP、Sparkle；预测 ETA 与跨天归档尚未在真实账户上累计观察一整天。
+- 并行会话核对：改动前确认 `SideRailView.swift` 等并行会话文件时间戳仍为 11-04，本轮未覆盖其改动；工作区仍有 30 余个未提交改动。
+
+## 未发布（2026-11-06）· 贴边竖条形态补齐打包安装（v1.5.11 · 第 98 版）
+
+- 反馈与根因：用户反馈「打开的是旧版」。核对发现 11-04 21:43 已用当时源码编译出带贴边竖条（rail）的可执行文件（`.build/.../release/CodexPetEnergy`，含 `rail` 字面量），但打包/安装那一步没有执行；`~/Applications/算力环.app` 一直是 16:41 的 `1.5.10 / 97` 包，二进制里检索不到 `rail`。两份包版本号相同、内容不同，所以界面看的是旧内容、版本号也看不出差别。
+- 本轮：源码未改动，只补版本标识与打包安装。`Resources/Info.plist` 升到 `1.5.11 / 98`；用 `scripts/build-app.sh`（SDK `MacOSX26.5`、`CODEX_PET_ENERGY_DISABLE_SANDBOX=1`）重新打包，安装包 `~/Applications/算力环.app` 的二进制 SHA256 为 `4c3a40bb31439187309b66cdce851b0ce12f2e493e8d697f251832d214359466`（与构建产物一致），`codesign --verify --deep --strict` 通过。
+- 安装验证：正常退出旧实例、覆盖安装后启动，`--cli status` 返回 `version 1.5.11`、`build 98`、`buildDate 2026-11-06`、`form rail`、`frame 168×179`；`snapshot` 渲染出竖条界面（豆包/失败、Grok Bot 8%、WorkBuddy、Codex 66%、DeepSeek ¥38.0 + 优惠行 + 专注行）。各账户读数刷新正常。
+- 旧副本清理（用户要求「旧版都删除」，已完成）：删除 `~/Applications` 下 7 个 `算力环安装备份-*`、1 个 `算力环恢复暂存-*`、`~/Library/Application Support/算力环备份`（v1.5.9/96）；随后按同一要求删除唯一的回退归档 `~/Library/Application Support/算力环归档/算力环-v1.5.10-build97-2026-11-04.app`、`~/Library/Caches/CodexPetEnergy-mini2rows` 与 `CodexPetEnergy-rail`（各含 1.5.10/97 旧构建）、`~/.dsh/bot/workspace/算力环交付备份/…/installed-v1.5.10-97/算力环.app`，以及仓库内 gitignore 的本地旧产物：`.build-local/App-v75/算力环.app`、`.build-local/App/{Codex算力条,算力环}.app`、`.build-local/backups/pre-window-first-算力环.app`、`design/*/before/Codex算力条.app`（6 个，1.3.0）、`dist/release-v1.4.0/{算力环.app, CodexEnergyBar-v1.4.0-macOS-arm64.zip}`、`dist/upgrade-20261023/算力环.app` 与 `安装前备份-m2ey0euf/算力环.app`（1.4.0）。对已删除路径执行 `lsregister -u`，并重新注册 `~/Applications/算力环.app`；清理后全盘复查只剩 `~/Applications/算力环.app` 与构建输出 `~/Library/Caches/CodexPetEnergy/算力环.app`（两者均为 1.5.11/98），Spotlight 同 bundle id 结果只剩前者。1.4.0 的 `RELEASE_NOTES.md` 与交付补丁文件保留（属记录，不是可运行旧版）。
+- 贴边竖条口径（沿用 `docs/CLI.md`）：宽 168 pt，每账户一行 26 pt，高度 = 9 + 26 × 行数 + 20 优惠行 + 20 状态行；低于 30%、读取失败或未配置的账户标红置顶，组内按百分比升序；拖动距屏幕边缘 24 pt 内吸附贴边，位置键为 `energy-rail-edge` / `energy-rail-top-y` / `energy-rail-x`；`form bar|rail` 切换，形态仍属于 `compact`。
+- 未验证：多屏热插拔后竖条边缘位置、12 个账户全量行数、长时间挂机稳定性；本轮未重跑 `swift build` 全量回归以外的布局快照脚本。
+- 版本 1.5.11 / 98。
+
+## 未发布（2026-11-04）· Mini 取消 6 格上限 + 客户端开着即显示（v1.5.10 · 第 97 版）
+
+- Mini 取消 6 格上限：可见账户上限由 6 提到 12（最多 4 行 × 3 列），高度仍为 50 × 行数 + 4 + 92 + 9，行数由可见账户数决定；7–9 个账户为 3 行 255 pt，10–12 个为 4 行 305 pt。账户多时不再因为排在 6 格之后被藏起来。
+- 显示规则改为「客户端开着就显示」：豆包、WorkBuddy、WorkBuddy AI、百度搭子、千问办公、Qoder CN、Trae CN 与 Gemini 只在客户端没有运行时收起；客户端在运行时即使读取失败或未配置也照常显示。DeepSeek 未配置时仍隐藏，Codex 永不隐藏。未新增 Grok Bot / ZCode 的客户端映射。
+- Gemini 纳入客户端跟随显示：凭据在本机磁盘/钥匙串，读取本身不依赖 Gemini 应用运行；Mini 条跟随应用开合只是“没开就不占格”的显示偏好，不是技术依赖。
+- 回归与文档：可见性断言改为“客户端运行 + 读取失败/未配置 → 不隐藏，客户端未运行 → 隐藏”；Mini 布局契约改为 ≤4 行 / 12 格，并补充 7 个与 9 个账户 → 3 行 255 pt 用例；README、使用说明、隐私与数据、UI 设计规范与 CLI 文档同步新口径。未运行构建与快照。
+- 版本 1.5.10 / 97。
+
 ## 未发布（2026-11-03）· 专注倒计时 + Mini 条排版瘦身（v1.5.9 · 第 96 版）
 
 - 新增 `Sources/CodexPetEnergy/WorkSession.swift`：专注倒计时状态机（纯 Foundation，不依赖 SwiftUI/AppKit）。默认工作 45 分钟、休息 5 分钟，休息结束自动进入下一轮；支持暂停/继续/跳过休息/推迟 5 分钟（每轮一次）/重置；倒计时按绝对时刻计算，睡眠或退出后回来迟到超过 120 秒只切换状态、不响铃；状态写入 `UserDefaults`（`energy-focus-session`），重启后接着上一轮，到点已久的一轮直接作废。
@@ -48,6 +424,14 @@
 
 | 版本 | 构建号 | 构建日期 | 状态 | 摘要 |
 | --- | --- | --- | --- | --- |
+| v1.5.19 | 108 | 2026-11-21 | 本机 release 安装，未发布 | 修「右键没反应」：`hitTest` 把右键 / Control+左键先落到容器视图再弹 `menuProvider()`（SwiftUI 子视图原本会吞掉这类事件）；Control+左键不再限定紧凑态与标题栏；状态项订阅 `[.leftMouseUp, .rightMouseDown]`，右键与 Control+左键弹同一份 `makeMenu()`，纯左键行为未动。菜单项内容 / 顺序 / 文案、拖动、点按跳转、Esc 全部不变；新增 `PanelMenuRouting` 路由表与 `PanelMenuRoutingSelfTest` |
+| v1.5.18 | 106 | 2026-11-16 | 本机 release 安装，未发布 | 贴边竖条数值从 K·M 缩写改为完整数字（带千分位逗号，与总览卡 / help 同一口径）：视频行新增 `railVideoValueWidth = 92`（实测七位带逗号 88 pt + 4 pt 余量），账户行 `railValueWidth` 56 → 72（实测「1,729.7」66 pt + 4、「WorkBuddy AI」66 pt 名字预算 70 pt 的交集），积分 `1.7K → 1,729.7`；横条 `formattedValue(isDense: true)` 仍给 `1.7K`、168×273 尺寸与三态规则不变；`compactPoints` 删除 |
+| v1.5.17 | 104 | 2026-11-15 | 本机 release 安装，未发布 | 贴边竖条新增固定「视频算力」区：LibTV / 小云雀积分按 K·M 压缩显示，点击打开总览；布局改为 9 + 26×账户 + 16 + 26×视频 + 20 + 20，只读同一份快照、不新增请求 |
+| v1.5.16 | 103 | 2026-11-15 | 本机 release 安装，未发布 | 视频算力第二平台换成小云雀官方只读接口（Cookie 只读副本 + 现算签名，不扣积分）；到期 / 预计更新改为秒级倒计时并由卡片自己的 `TimelineView` 驱动；只读通道 schema 2，`localBalance` / `running` 退出；修掉 draft 价被标准档覆盖的取数错误 |
+| v1.5.15 | 102 | 2026-11-14 | 本机 release 安装，未发布 | 额度语义分百分比窗口 / 现金余额 / 积分 / 不可用四类，跨账户建议只在百分比窗口之间给出；新增 `energyctl advise|quota|forecast|days|usage`、只读 HTTP API 与 MCP |
+| v1.5.14 | 101 | 2026-11-08 | 本机 release 安装，未发布 | 横条窄形态补回「谷时 / 峰时」标签 |
+| v1.5.13 | 100 | 2026-11-08 | 本机 release 安装，未发布 | Mini 省钱灯行改为 DeepSeek 谷时 / 峰时秒级倒计时 |
+| v1.5.12 | 99 | 2026-11-08 | 本机 release 安装，未发布 | 竞品数据能力接入：趋势页、每日归档、耗尽预测、动态建议、JSON / CSV 导出 |
 | v1.5.9 | 96 | 2026-11-03 | 本地构建，未发布 | Mini 条排版对齐修复 + 尺寸瘦身（296 pt 宽）、新增 0 档界面大小、铃声改为铁钟敲击 |
 | v1.5.8 | 95 | 2026-11-03 | 本地构建，未发布 | 新增专注倒计时：45 分钟工作 / 5 分钟休息、到点响铃与休息卡片、Mini 条专注行 |
 | v1.5.7 | 94 | 2026-10-30 | Grok 包已本机安装；异步待命候选已安装，真实熄屏未验 | Grok Bot 原生额度与恢复观测已真实读取；熄屏待命修正待整包与现场验证 |

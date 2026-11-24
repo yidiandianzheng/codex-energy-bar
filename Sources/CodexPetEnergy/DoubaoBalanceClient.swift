@@ -96,7 +96,8 @@ enum DoubaoQuotaParser {
                         title: section.title ?? windowType.title,
                         remainingPercent: remaining,
                         resetAt: resetDate(from: limit),
-                        isPrimary: identifier == "H5"
+                        isPrimary: identifier == "H5",
+                        durationMins: windowDurationMins(windowType.id)
                     ))
                 }
             }
@@ -122,8 +123,18 @@ enum DoubaoQuotaParser {
         return formatter.string(from: date)
     }
 
-    private static func windowType(from limit: [String: Any]) -> (id: String, title: String)? {
-        if let raw = limit["window_type"] {
+    /// 豆包用窗口类型名表达周期：5 小时 / 7 天 / 每月。套餐总额没有可靠周期，
+    /// 保留 nil，让节奏判断明确说「窗口长度未知」而不是猜 5 小时。
+    private static func windowDurationMins(_ identifier: String) -> Int? {
+        switch identifier {
+        case "H5": return 300
+        case "D7": return 10_080
+        case "M1": return 30 * 1_440
+        default: return nil
+        }
+    }
+
+    private static func windowType(from limit: [String: Any]) -> (id: String, title: String)? {        if let raw = limit["window_type"] {
             if let number = raw as? NSNumber {
                 switch number.intValue {
                 case 1: return ("H5", "当前时段")

@@ -10,24 +10,47 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         static let y = "codex-energy-panel-position-y"
     }
 
+    /// 侧边条单独一套位置键：横条的位置完全不受影响。
+    /// `topY` 记录窗口上边缘，重启时用 `topY - height` 换算回 origin.y，
+    /// 这样即使行数变化，竖条的上边缘也不会漂。
+    private enum RailKeys {
+        static let edge = "energy-rail-edge"
+        static let topY = "energy-rail-top-y"
+        static let x = "energy-rail-x"
+    }
+
+    private enum RailEdge: String {
+        case left
+        case right
+    }
+
     private let store: EnergyStore
     private let refreshData: () -> Void
     private let refreshBalances: () -> Void
     private let panel: EnergyFloatingPanel
     private var statusItem: NSStatusItem?
     private var modeObserver: AnyCancellable?
+
+    /// 只在自测切页的一瞬间为 true（见 `rcTestSetPage`）；生产路径恒为 false。
+    private var rcTestQuietPageSwitch = false
     private var compactAccountsObserver: AnyCancellable?
+    /// 面板可见性监听：隐藏 / 离屏就停系统页采样，回到屏上再恢复。
+    private var visibilityObservers: [NSObjectProtocol] = []
     private var displayedMode: EnergyPanelMode = .compact
+    private var displayedForm: CompactPanelForm
     private var suppressAnimations = false
     private var snapshotPath: String?
     private var refreshHostedContent: (() -> Void)?
     private var compactOrigin: CGPoint?
     private var lastCompactAccountCount = 0
+    /// 竖条视频区上一次占用的平台行数；行数不变就不重排窗口。
+    private var lastRailVideoRows = 0
 
     init(store: EnergyStore, refreshBalances: @escaping () -> Void, refreshData: @escaping () -> Void) {
         self.store = store
         self.refreshData = refreshData
         self.refreshBalances = refreshBalances
+        displayedForm = store.panelForm
         panel = EnergyFloatingPanel(
             contentRect: CGRect(origin: .zero, size: EnergyPanelLayout.size(
                 for: .compact,
@@ -40,13 +63,28 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         super.init()
 
         let contentView = PanelContentView(
-            rootView: EnergyPanelView(store: store, refresh: refreshData, showMore: { [weak self] in self?.showMore() }),
+            rootView: EnergyPanelView(
+                store: store,
+                refresh: refreshData,
+                showMore: { [weak self] in self?.showMore() },
+                railRowCapacity: { [weak self] videoRows in
+                    self?.railRowCapacity(videoRows: videoRows)
+                        ?? EnergyPanelLayout.railRowCapacity(
+                            screenHeight: NSScreen.main?.visibleFrame.height ?? 0, videoRows: videoRows)
+                }
+            ),
             menuProvider: { [weak self] in self?.makeMenu() ?? NSMenu() },
             dragDidEnd: { [weak self] in self?.saveDraggedPosition() },
             isCompact: { [weak store] in store?.mode == .compact },
+            isRail: { [weak store] in store?.mode == .compact && store?.panelForm == .rail },
             activateCompactTarget: { [weak store] in store?.activate($0) }
         )
         panel.contentView = contentView
+        // 右键 / Control+左键改由窗口层判定：事件对象在手，不必再在 hitTest 里猜 currentEvent。
+        // 不命中时返回 false，窗口原样下发，左键点击 / 拖动 / hover 行为一字未改。
+        panel.interceptMenuTrigger = { [weak contentView] event in
+            contentView?.handleMenuTrigger(event) ?? false
+        }
         refreshHostedContent = { [weak contentView] in contentView?.refreshHostedContent() }
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -63,6 +101,11 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             .dropFirst()
             .sink { [weak self] mode in
                 guard let self else { return }
+                // 自测「静默切页」期间由 rcTestSetPage 自己算尺寸，不进 resize(for:)：
+                // 那里有 orderFrontRegardless + makeKey，而 makeKey 会让本进程变成活动应用（本机实测：
+                // 解锁会话下 store.setMode 一发下去 active 就翻成 true）。
+                // 生产代码永远不会把这个标记置 true，生产行为与改动前一字不差。
+                if self.rcTestQuietPageSwitch { return }
                 self.resize(for: mode)
                 if mode == .balance { self.refreshBalancesIfStale() }
             }
@@ -71,15 +114,25 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         // Accounts appear/disappear from the compact bar when clients start or
         // quit (or auto-hide is toggled): the window must follow the visible
         // row count, otherwise it keeps a stale height and clips or pads.
-        compactAccountsObserver = Publishers.CombineLatest(store.$hiddenBalanceIDs, store.$balances)
+        compactAccountsObserver = Publishers.CombineLatest3(store.$hiddenBalanceIDs, store.$balances, store.$videoCompute)
             .dropFirst()
             // Published emits before the stored value changes; calculate after both updates settle.
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _ in
+            .sink { [weak self] _, _, _ in
                 guard let self else { return }
                 let newCount = self.store.compactBalanceReadings.count
                 let oldCount = self.lastCompactAccountCount
                 self.lastCompactAccountCount = newCount
+                // 视频区固定占两行，只有平台条数真的变了才需要跟着改窗口高度；
+                // 积分数值刷新不改变行数，所以不 resize，避免每 15 分钟抖一次窗口。
+                let newVideoRows = self.store.railVideoRows
+                let oldVideoRows = self.lastRailVideoRows
+                self.lastRailVideoRows = newVideoRows
+                // 竖条每个账户占一行：行数变化就是高度变化，直接重排。
+                if self.store.mode == .compact, self.store.panelForm == .rail {
+                    if newCount != oldCount || newVideoRows != oldVideoRows { self.resize(for: .compact) }
+                    return
+                }
                 let oldRows = EnergyPanelLayout.accountRows(for: oldCount)
                 let newRows = EnergyPanelLayout.accountRows(for: newCount)
                 guard oldRows != newRows else { return }
@@ -95,13 +148,62 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         item.button?.image = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: "算力环")
         item.button?.target = self
         item.button?.action = #selector(toggleVisibility)
+        // 默认只有左键会发送 action，右键必须显式订阅，否则点图标右键永远没反应。
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseDown])
         statusItem = item
         lastCompactAccountCount = store.compactBalanceReadings.count
+        lastRailVideoRows = store.railVideoRows
+        observePanelVisibility()
         showInitialPanel()
     }
 
+    deinit {
+        let center = NotificationCenter.default
+        visibilityObservers.forEach { center.removeObserver($0) }
+    }
+
+    /// 系统页只在面板真的看得见时采样。AppKit 没有「窗口上 / 下屏」通知
+    /// （`NSWindow.didOrderOnScreenNotification` 并不存在），所以用遮挡状态、
+    /// 关闭通知和 App 隐藏 / 显示兜住全部入口，自己的显示与隐藏调用点再显式上报一次。
+    private func observePanelVisibility() {
+        let center = NotificationCenter.default
+        func watch(_ name: NSNotification.Name, object: Any?) {
+            visibilityObservers.append(center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.store.setSystemPageVisible(self.isPanelReadable)
+                }
+            })
+        }
+        watch(NSWindow.didChangeOcclusionStateNotification, object: panel)
+        watch(NSWindow.willCloseNotification, object: panel)
+        watch(NSApplication.didHideNotification, object: nil)
+        watch(NSApplication.didUnhideNotification, object: nil)
+    }
+
+    /// 面板此刻值不值得继续采样：在屏上、未被完全遮挡、App 没有整体隐藏。
+    private var isPanelReadable: Bool {
+        panel.isVisible && panel.occlusionState.contains(.visible) && !NSApp.isHidden
+    }
+
+    /// 隐藏入口统一走这里：离开屏幕就立刻停掉系统页采样。
+    private func hidePanelAndStopSampling() {
+        panel.orderOut(nil)
+        store.setSystemPageVisible(false)
+    }
+
+    /// 显示入口统一上报一次：`setSystemPageVisible` 只在状态真的变化时才动采样器。
+    private func reportPanelVisibility() {
+        store.setSystemPageVisible(isPanelReadable)
+    }
+
     private func saveDraggedPosition() {
-        let compactSize = panelSize(for: .compact)
+        if store.mode == .compact, store.panelForm == .rail {
+            saveDraggedRailPosition()
+            return
+        }
+        // 横条的位置始终按横条高度换算，即使当前形态是竖条也不能被带偏。
+        let compactSize = barCompactSize()
         let origin: CGPoint
         if store.mode == .compact {
             origin = panel.frame.origin
@@ -117,6 +219,13 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     }
 
     private func showInitialPanel() {
+        if store.panelForm == .rail {
+            let size = railSize()
+            setFrameKeepingVisible(storedRailFrame(size: size) ?? defaultRailFrame(size: size))
+            compactOrigin = panel.frame.origin
+            panel.orderFrontRegardless()
+            return
+        }
         let size = panelSize(for: .compact)
         let frame: CGRect
         if UserDefaults.standard.object(forKey: PositionKeys.x) != nil,
@@ -152,6 +261,10 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     }
 
     private func resize(for mode: EnergyPanelMode) {
+        if mode == .compact, store.panelForm == .rail {
+            resizeRail()
+            return
+        }
         let size = panelSize(for: mode)
         let current = panel.frame
         if mode != .compact, displayedMode == .compact {
@@ -168,6 +281,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         let target = PanelFrameLayout.clamped(proposed, to: visible)
 
         displayedMode = mode
+        if mode == .compact { displayedForm = .bar }
         guard current.size != target.size || current.origin != target.origin else { return }
         if mode == .compact {
             compactOrigin = target.origin
@@ -182,7 +296,10 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             } completionHandler: { [weak self] in self?.panel.invalidateShadow() }
         }
         panel.orderFrontRegardless()
-        if mode != .compact { panel.makeKey() }
+        if mode != .compact {
+            panel.makeKey()
+            reportPanelVisibility()
+        }
     }
 
     private func setFrameKeepingVisible(_ proposed: CGRect) {
@@ -191,10 +308,148 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     }
 
     private func panelSize(for mode: EnergyPanelMode) -> CGSize {
-        EnergyPanelLayout.size(
+        if mode == .compact, store.panelForm == .rail { return railSize() }
+        return EnergyPanelLayout.size(
             for: mode,
             accounts: EnergyPanelLayout.visibleAccountCount(for: store.compactBalanceReadings.count)
         )
+    }
+
+    /// 横条尺寸单独保留一份，供位置换算使用；不受当前形态影响。
+    private func barCompactSize() -> CGSize {
+        EnergyPanelLayout.size(
+            for: .compact,
+            accounts: EnergyPanelLayout.visibleAccountCount(for: store.compactBalanceReadings.count)
+        )
+    }
+
+    /// 竖条账户行的容量：视频算力区先占位，剩下的屏高才分给账户行。
+    private func railRowCapacity(videoRows: Int) -> Int {
+        let height = (panel.screen ?? NSScreen.main)?.visibleFrame.height ?? 0
+        return EnergyPanelLayout.railRowCapacity(screenHeight: height, videoRows: videoRows)
+    }
+
+    private func railSize() -> CGSize {
+        EnergyPanelLayout.railSize(rows: EnergyPanelLayout.railRows(
+            visibleAccounts: store.compactBalanceReadings.count,
+            capacity: railRowCapacity(videoRows: store.railVideoRows)),
+            videoRows: store.railVideoRows)
+    }
+
+    /// 竖条换尺寸时固定上边缘，并停在可见范围内；贴边状态继续保持。
+    private func resizeRail() {
+        let size = railSize()
+        let current = panel.frame
+        let visible = (panel.screen ?? NSScreen.main)?.visibleFrame
+        let wasRail = displayedMode == .compact && displayedForm == .rail
+        var origin: CGPoint
+        if wasRail {
+            origin = CGPoint(x: current.minX, y: current.maxY - size.height)
+            if let visible, let edge = storedRailEdge {
+                origin.x = edge == .left ? visible.minX : visible.maxX - size.width
+            }
+        } else {
+            // 从横条或展开页切过来：右边缘与上边缘保持不动，避免跳位。
+            origin = CGPoint(x: current.maxX - size.width, y: current.maxY - size.height)
+        }
+        let proposed = CGRect(origin: origin, size: size)
+        let target = visible.map { PanelFrameLayout.clamped(proposed, to: $0) } ?? proposed
+        persistRailPosition(target)
+
+        displayedMode = .compact
+        displayedForm = .rail
+        guard current.size != target.size || current.origin != target.origin else { return }
+        if suppressAnimations || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.setFrame(target, display: true)
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.28
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.8, 0.2, 1)
+                panel.animator().setFrame(target, display: true)
+            } completionHandler: { [weak self] in self?.panel.invalidateShadow() }
+        }
+        panel.orderFrontRegardless()
+        // 竖条仍是 compact：不调用 makeKey，不抢焦点。
+    }
+
+    /// 横条保存的位置；没有保存过时返回 nil。
+    private func storedBarOrigin() -> CGPoint? {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: PositionKeys.x) != nil,
+              defaults.object(forKey: PositionKeys.y) != nil else { return nil }
+        return CGPoint(x: defaults.double(forKey: PositionKeys.x),
+                       y: defaults.double(forKey: PositionKeys.y))
+    }
+
+    private var storedRailEdge: RailEdge? {
+        UserDefaults.standard.string(forKey: RailKeys.edge).flatMap(RailEdge.init(rawValue:))
+    }
+
+    /// 重启后按保存的上边缘换算 origin.y，保证上边缘不会随高度漂移。
+    private func storedRailFrame(size: CGSize) -> CGRect? {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: RailKeys.topY) != nil else { return nil }
+        let top = defaults.double(forKey: RailKeys.topY)
+        let visible = (panel.screen ?? NSScreen.main)?.visibleFrame
+        let x: CGFloat
+        switch storedRailEdge {
+        case .left:
+            x = visible?.minX ?? CGFloat(defaults.double(forKey: RailKeys.x))
+        case .right:
+            x = (visible?.maxX ?? size.width) - size.width
+        case nil:
+            if defaults.object(forKey: RailKeys.x) != nil {
+                x = CGFloat(defaults.double(forKey: RailKeys.x))
+            } else if let visible {
+                x = visible.maxX - size.width
+            } else {
+                x = 0
+            }
+        }
+        return CGRect(x: x, y: top - size.height, width: size.width, height: size.height)
+    }
+
+    private func defaultRailFrame(size: CGSize) -> CGRect {
+        guard let visible = (panel.screen ?? NSScreen.main)?.visibleFrame else {
+            return CGRect(origin: .zero, size: size)
+        }
+        return CGRect(x: visible.maxX - size.width, y: visible.maxY - size.height - 20,
+                      width: size.width, height: size.height)
+    }
+
+    /// 记录竖条的上边缘与横向位置；不改变贴边状态，也不触发吸附。
+    private func persistRailPosition(_ frame: CGRect) {
+        let defaults = UserDefaults.standard
+        defaults.set(frame.maxY, forKey: RailKeys.topY)
+        defaults.set(frame.minX, forKey: RailKeys.x)
+    }
+
+    /// 拖动结束：距左右边缘 24 pt 内吸附贴边并记住方向，否则保留自由位置。
+    private func saveDraggedRailPosition() {
+        let defaults = UserDefaults.standard
+        let visible = (panel.screen ?? NSScreen.main)?.visibleFrame
+        var frame = panel.frame
+        var edge: RailEdge?
+        if let visible {
+            if frame.minX - visible.minX <= EnergyPanelLayout.railSnapDistance {
+                edge = .left
+                frame.origin.x = visible.minX
+            } else if visible.maxX - frame.maxX <= EnergyPanelLayout.railSnapDistance {
+                edge = .right
+                frame.origin.x = visible.maxX - frame.width
+            }
+            if frame != panel.frame {
+                panel.setFrame(PanelFrameLayout.clamped(frame, to: visible), display: true)
+                frame = panel.frame
+            }
+        }
+        if let edge {
+            defaults.set(edge.rawValue, forKey: RailKeys.edge)
+        } else {
+            defaults.removeObject(forKey: RailKeys.edge)
+        }
+        defaults.set(frame.maxY, forKey: RailKeys.topY)
+        defaults.set(frame.minX, forKey: RailKeys.x)
     }
 
     func control(_ request: EnergyCLIRequest) -> [String: Any] {
@@ -206,6 +461,10 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     private func applyControl(_ request: EnergyCLIRequest) -> [String: Any] {
         suppressAnimations = true
         defer { suppressAnimations = false }
+        // `status` / 菜单里的开关都报内存值，而磁盘是唯一可信来源：进任何一条 CLI /
+        // HTTP / MCP 命令前先对齐一次，报告出来的策略就不会和磁盘偏好分叉。
+        store.syncAutoHideFromDefaults()
+        var exportPath: String?
         switch request.command {
         case "status": break
         case "night-watch":
@@ -236,7 +495,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             store.setMode(mode)
             panel.orderFrontRegardless()
             if mode != .compact { panel.makeKey() }
-        case "hide": panel.orderOut(nil)
+            reportPanelVisibility()
+        case "hide": hidePanelAndStopSampling()
         case "size":
             guard let size = CompactPanelSize(rawValue: request.value ?? "") else {
                 return ["ok": false, "error": "无效尺寸"]
@@ -244,13 +504,28 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             size.save()
             resize(for: store.mode)
             saveDraggedPosition()
+        case "form":
+            guard let form = CompactPanelForm(rawValue: request.value ?? "") else {
+                return ["ok": false, "error": "无效形态"]
+            }
+            store.setPanelForm(form)
+            applyPanelFormChange()
         case "move":
             guard let x = request.x, let y = request.y else { return ["ok": false, "error": "缺少坐标"] }
             setFrameKeepingVisible(CGRect(origin: CGPoint(x: x, y: y), size: panel.frame.size))
             saveDraggedPosition()
         case "refresh": refreshData()
+        case "export":
+            guard let format = request.value, ["json", "csv"].contains(format),
+                  let path = store.exportInsights(format) else {
+                return ["ok": false, "error": "导出失败，请检查本机目录权限"]
+            }
+            exportPath = path
         case "snapshot":
             break
+        case "advise", "quota", "forecast", "days", "usage", "video":
+            // 只读命令：不动面板、不触发刷新，直接走共用的响应构造器。
+            return readOnlyResponse(request)
         default: return ["ok": false, "error": "未知命令"]
         }
         if request.command != "status" {
@@ -327,6 +602,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             "errors": store.radarSnapshot?.errors ?? []
         ]
         let versionInfo = AppVersionInfo.current
+        let headroomValue: Any = ReadOnlyPayloads.headroomJSON(store.insights.headroom) ?? NSNull()
         let news: [String: Any] = [
             "count": store.newsSnapshot?.items.count ?? 0,
             "checkedAt": store.newsSnapshot.map { $0.checkedAt.timeIntervalSince1970 as Any } ?? NSNull(),
@@ -337,7 +613,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             "build": versionInfo.isPackaged ? versionInfo.buildNumber : "development",
             "version": versionInfo.shortVersion,
             "buildDate": versionInfo.buildDateText.map { $0 as Any } ?? NSNull(),
-            "mode": store.mode.rawValue, "selectedAccount": store.selectedAccountID, "visible": panel.isVisible,
+            "mode": store.mode.rawValue, "form": store.panelForm.rawValue,
+            "selectedAccount": store.selectedAccountID, "visible": panel.isVisible,
             "lastIntelMode": store.lastIntelMode.rawValue,
             "sizeLevel": CompactPanelSize.load().rawValue,
             "autoHideInactiveAccounts": store.autoHideInactiveAccounts,
@@ -371,8 +648,27 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             "refreshing": store.currentPageIsRefreshing,
             "radar": radar,
             "news": news,
+            "insights": [
+                "generatedAt": store.insights.generatedAt == .distantPast
+                    ? NSNull() : store.insights.generatedAt.timeIntervalSince1970 as Any,
+                "dayCount": store.insights.dayCount,
+                "todayTokens": store.insights.todayTokens,
+                "forecastCount": store.insights.forecasts.count,
+                "beforeResetCount": store.insights.beforeResetCount,
+                "headroom": headroomValue,
+                // 与 energyctl advise 同源的精简版（不含 accounts 明细），
+                // 老字段一个都没动，脚本可以按需选读。
+                "advice": ReadOnlyPayloads.adviceSummary(insights: store.insights,
+                                                         advice: store.balanceAdvice,
+                                                         readings: store.allBalanceReadings,
+                                                         now: now),
+                "comparableAccountCount": store.insights.metrics.values.filter { $0.isCrossAccountComparable }.count,
+                "recentAlerts": store.insights.alerts.map { ["window": $0.windowKey, "level": $0.level, "usedPercent": $0.usedPercent] },
+            ],
             "quota": quota,
             "balances": balances,
+            // status 只放视频算力的精简摘要；完整数组走 `energyctl video` / `/video` / MCP。
+            "videoCompute": ReadOnlyPayloads.videoSummary(store.videoCompute, now: now),
             "advice": [
                 "headline": store.balanceAdvice.headline,
                 "detail": store.balanceAdvice.detail,
@@ -382,8 +678,37 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             ]
         ]
         if request.command == "refresh" { result["refreshRequested"] = true }
+        if let exportPath { result["exportPath"] = exportPath; result["exportFormat"] = request.value ?? "" }
         if let snapshotPath { result["snapshot"] = snapshotPath }
         return result
+    }
+
+    /// 只读命令的统一出口：CLI、HTTP API、MCP 拿到的都是这一份 JSON。
+    private func readOnlyResponse(_ request: EnergyCLIRequest) -> [String: Any] {
+        let now = Date()
+        let insights = store.insights
+        let readings = store.allBalanceReadings
+        switch request.command {
+        case "advise":
+            return ReadOnlyPayloads.advice(insights: insights, advice: store.balanceAdvice,
+                                           readings: readings, now: now)
+        case "quota":
+            return ReadOnlyPayloads.quota(insights: insights, readings: readings, now: now)
+        case "forecast":
+            return ReadOnlyPayloads.forecast(insights: insights)
+        case "video":
+            return ReadOnlyPayloads.video(store.videoCompute, now: now)
+        case "days":
+            return ReadOnlyPayloads.days(insights: insights, requested: Int(request.value ?? "") ?? 30)
+        case "usage":
+            guard let format = request.value,
+                  let payload = ReadOnlyPayloads.usagePayload(insights: insights, format: format) else {
+                return ["ok": false, "error": "用法：usage json|csv"]
+            }
+            return payload
+        default:
+            return ["ok": false, "error": "未知命令"]
+        }
     }
 
     private func renderPanelSnapshot() -> String? {
@@ -405,12 +730,19 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
 
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
+        // 菜单勾选态来自内存，磁盘才是唯一可信来源：出菜单前对齐一次，
+        // 免得外部改过偏好后勾选和实际行为对不上（相等时这里是一次空操作）。
+        store.syncAutoHideFromDefaults()
         let quotaItem = item("打开账户页", action: #selector(showQuota))
         quotaItem.isEnabled = store.mode != .quota
         menu.addItem(quotaItem)
         let balanceItem = item("打开总览页", action: #selector(showBalance))
         balanceItem.isEnabled = store.mode != .balance
         menu.addItem(balanceItem)
+        // 面板没显示时这一项永远可用：打开就是要让它显示出来并开始采样。
+        let systemItem = item("打开系统监测", action: #selector(showSystem))
+        systemItem.isEnabled = store.mode != .system || !panel.isVisible
+        menu.addItem(systemItem)
         let projectsItem = item("打开今日用量", action: #selector(showProjects))
         projectsItem.isEnabled = store.mode != .projects
         menu.addItem(projectsItem)
@@ -508,14 +840,22 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             sizeItem.state = size == CompactPanelSize.load() ? .on : .off
             menu.addItem(sizeItem)
         }
+        for form in CompactPanelForm.allCases {
+            let formItem = item("形态：\(form.title)", action: #selector(changePanelForm(_:)))
+            formItem.representedObject = form.rawValue
+            formItem.state = form == store.panelForm ? .on : .off
+            menu.addItem(formItem)
+        }
         menu.addItem(.separator())
         let autoHideItem = item("自动隐藏未打开应用的账户", action: #selector(toggleAutoHide))
         autoHideItem.state = store.autoHideInactiveAccounts ? .on : .off
-        autoHideItem.toolTip = "豆包、WorkBuddy、千问办公、Qoder CN、Trae CN 等客户端未运行时，Mini 条不再为它们占位；总览页仍显示全部账户。"
+        // 文案由策略生成（`AccountVisibility.autoHideMenuToolTip`）：以前手写只列了 5 个应用，
+        // 策略已经覆盖 9 个，加来源就得记着改文案，必然过期。
+        autoHideItem.toolTip = AccountVisibility.autoHideMenuToolTip
         menu.addItem(autoHideItem)
         let pricingRowItem = item("在 Mini 条显示省钱灯", action: #selector(togglePricingRow))
         pricingRowItem.state = store.showsPricingRow ? .on : .off
-        pricingRowItem.toolTip = "显示当前能力达标模型里性价比最高的选择、DeepSeek 谷时/峰时状态；点这一行查看完整折扣与下次变价。"
+        pricingRowItem.toolTip = "显示 DeepSeek 当前谷时/峰时与距下次变价的秒级倒计时；点这一行查看完整折扣与免费时段。"
         menu.addItem(pricingRowItem)
         menu.addItem(item("打开余额配置文件", action: #selector(openBalanceConfig)))
         menu.addItem(item("隐藏浮窗（点击菜单栏图标找回）", action: #selector(hidePanel)))
@@ -545,7 +885,9 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
 
     private func showMore() {
         guard let view = panel.contentView else { return }
-        makeMenu().popUp(positioning: nil, at: CGPoint(x: view.bounds.maxX - 60, y: view.bounds.maxY - 42), in: view)
+        // 走 PanelMenuPresenter：默认实现就是原来那句 makeMenu().popUp(positioning:at:in:)，
+        // 坐标与参数一字未改；自测换成记录器后能拿到「更多」这份菜单做同源性比对。
+        PanelMenuPresenter.popUpAt(makeMenu(), CGPoint(x: view.bounds.maxX - 60, y: view.bounds.maxY - 42), view)
     }
 
     @objc private func openBalanceConfig() {
@@ -553,21 +895,46 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         NSWorkspace.shared.open(url)
     }
 
-    @objc private func hidePanel() { panel.orderOut(nil) }
+    @objc private func hidePanel() { hidePanelAndStopSampling() }
     @objc private func toggleVisibility() {
+        // 状态栏图标：右键与 Control+左键打开与「更多」同一份菜单；纯左键行为一字未改。
+        if popStatusItemMenu(for: PanelEventProbe.current()) { return }
         if panel.isVisible {
-            panel.orderOut(nil)
+            hidePanelAndStopSampling()
         } else {
             panel.orderFrontRegardless()
             if store.mode != .compact { panel.makeKey() }
+            reportPanelVisibility()
             if store.mode == .balance { refreshBalancesIfStale() }
         }
+    }
+
+    /// 状态栏图标的「菜单分支」单独抽出来，入参就是事件本身：
+    /// 生产路径由 `toggleVisibility` 传 `NSApp.currentEvent`，自测传进程内合成事件。
+    /// 返回 true 表示这次点击归菜单、不再走左键显隐；事件不是右键 / Control+左键时返回 false，
+    /// 纯左键的显隐逻辑因此和改动前完全一致。
+    @discardableResult
+    func popStatusItemMenu(for event: NSEvent?) -> Bool {
+        guard let event,
+              PanelMenuRouting.isStatusItemMenuTrigger(type: event.type, modifiers: event.modifierFlags) else {
+            return false
+        }
+        if let button = statusItem?.button { PanelMenuPresenter.popUp(makeMenu(), event, button) }
+        return true
     }
 
     @objc private func showRadar() { store.setMode(.radar) }
     @objc private func showLeaderboard() { store.setMode(.leaderboard) }
     @objc private func showNews() { store.setMode(.news) }
     @objc private func showBalance() { store.setMode(.balance) }
+    /// 菜单入口要把面板带回屏上：尺寸已经对时 resize 会提前返回，
+    /// 不显式 orderFront / makeKey 就会出现「当前页已是系统页、点了没反应」。
+    @objc private func showSystem() {
+        store.setMode(.system)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        reportPanelVisibility()
+    }
     @objc private func showQuota() { store.setMode(.quota) }
     @objc private func showProjects() { store.setMode(.projects) }
     @objc private func showPricing() { store.setMode(.pricing) }
@@ -587,6 +954,36 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         else { return }
         size.save()
         resize(for: store.mode)
+    }
+
+    @objc private func changePanelForm(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String,
+              let form = CompactPanelForm(rawValue: rawValue)
+        else { return }
+        store.setPanelForm(form)
+        applyPanelFormChange()
+        refreshHostedContent?()
+    }
+
+    /// 形态切换后立即重算尺寸与位置：不做动画，避免持久化时拿到中间帧。
+    private func applyPanelFormChange() {
+        guard store.mode == .compact else { return }
+        let previous = suppressAnimations
+        suppressAnimations = true
+        // 记住切换前的形态：只有「竖条 → 横条」时才需要把窗口拉回横条保存的位置，
+        // 此时窗口还停在竖条坐标上，绝不能把它写进横条的位置键。
+        let wasRail = displayedForm == .rail
+        resize(for: .compact)
+        if store.panelForm == .bar, wasRail, let barOrigin = storedBarOrigin() {
+            // 回到横条原来保存的位置，而不是竖条当前所在的坐标。
+            compactOrigin = barOrigin
+            let size = panelSize(for: .compact)
+            let proposed = CGRect(origin: barOrigin, size: size)
+            let visible = (panel.screen ?? NSScreen.main)?.visibleFrame ?? proposed
+            panel.setFrame(PanelFrameLayout.clamped(proposed, to: visible), display: true)
+        }
+        suppressAnimations = previous
+        panel.orderFrontRegardless()
     }
 
     @objc private func toggleAutoHide() {
@@ -649,6 +1046,23 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func resetPosition() {
+        if store.panelForm == .rail {
+            UserDefaults.standard.removeObject(forKey: RailKeys.edge)
+            UserDefaults.standard.removeObject(forKey: RailKeys.topY)
+            UserDefaults.standard.removeObject(forKey: RailKeys.x)
+            guard let visible = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+            let railFrame = defaultRailFrame(size: railSize())
+            persistRailPosition(railFrame)
+            if store.mode == .compact {
+                setFrameKeepingVisible(railFrame)
+            } else {
+                let size = panelSize(for: store.mode)
+                setFrameKeepingVisible(CGRect(x: visible.maxX - size.width, y: visible.maxY - size.height - 20,
+                                              width: size.width, height: size.height))
+            }
+            panel.orderFrontRegardless()
+            return
+        }
         UserDefaults.standard.removeObject(forKey: PositionKeys.x)
         UserDefaults.standard.removeObject(forKey: PositionKeys.y)
         let size = panelSize(for: store.mode)
@@ -658,5 +1072,59 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         setFrameKeepingVisible(frame)
         saveDraggedPosition()
         panel.orderFrontRegardless()
+    }
+}
+
+// MARK: - 右键自测钩子
+
+/// 只给 `RightClickSelfTest` 用的读回入口。写在这里（而不是把私有成员改成 internal）是因为
+/// Swift 的 `private` 对同文件扩展可见，这样既能让自测拿到面板窗口、状态栏按钮和两条菜单
+/// 构造路径，又不放宽任何生产可见性。这几个成员本身不做任何事，也不改变行为。
+extension EnergyPanelController {
+    var rcTestPanel: NSWindow? { panel }
+    var rcTestStatusButton: NSStatusBarButton? { statusItem?.button }
+    func rcTestShowMore() { showMore() }
+    @discardableResult func rcTestPopStatusItemMenu(_ event: NSEvent) -> Bool { popStatusItemMenu(for: event) }
+    func rcTestToggleVisibility() { toggleVisibility() }
+
+    /// 自测专用「静默切页」：只改 store 状态、按同一套布局把窗口尺寸算好，
+    /// 窗口始终留在屏幕外（alpha=0）。生产切页走的 `resize(for:)` 里有
+    /// `orderFrontRegardless()` 与 `makeKey()`，自测若直接调它会把用户正在用的应用的焦点抢走，
+    /// 所以这里绕开那两行。SwiftUI 的内容只依赖 `store.mode` / `store.panelForm`，
+    /// 视图树与真实切页完全一致，事件派发也不依赖窗口是否可见（本机实测）。
+    func rcTestSetPage(form: CompactPanelForm, mode: EnergyPanelMode, step: ((String) -> Void)? = nil) {
+        rcTestQuietPageSwitch = true
+        defer { rcTestQuietPageSwitch = false }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            store.setPanelForm(form)
+            step?("切页 setPanelForm 之后")
+            store.setMode(mode)
+            step?("切页 setMode 之后")
+            panel.setFrame(CGRect(x: -30_000, y: -30_000, width: panelSize(for: mode).width,
+                                  height: panelSize(for: mode).height), display: true)
+            step?("切页 setFrame 之后")
+            displayedMode = mode
+            displayedForm = mode == .compact ? form : displayedForm
+        }
+    }
+
+    /// 自测专用：把测试实例的状态栏图标从菜单栏收起来，避免用户菜单栏里凭空多出一个图标。
+    /// 按钮对象本身仍在（`rcTestStatusButton` 还能拿到），只是不参与显示。
+    func rcTestHideStatusItem() { statusItem?.isVisible = false }
+
+    /// 自测专用：状态栏项自己的可见标记（按钮所在窗口由系统状态栏复用，读窗口的 isVisible 不算数）。
+    var rcTestStatusItemIsVisible: Bool { statusItem?.isVisible ?? false }
+
+    /// 自测专用：焦点取证。真正决定「用户焦点有没有被抢」的是 `NSApp.isActive` 与系统前后台应用，
+    /// 不是本进程内部的 keyWindow —— 合成左键按下会让 AppKit 把面板记成本进程的 key 窗口，
+    /// 但只要本进程没被激活、前台应用仍是用户那个，用户的输入焦点就没有变化。
+    var rcTestFocusState: (keyWindow: String, isPanelKey: Bool, active: Bool, frontmost: String, frontmostIsUs: Bool) {
+        let app = NSWorkspace.shared.frontmostApplication
+        return (NSApp.keyWindow.map { String(describing: type(of: $0)) } ?? "nil",
+                NSApp.keyWindow === panel, NSApp.isActive,
+                "\(app?.bundleIdentifier ?? "?")/pid \(app?.processIdentifier ?? -1)",
+                app?.processIdentifier == ProcessInfo.processInfo.processIdentifier)
     }
 }

@@ -36,6 +36,8 @@ struct EnergyDashboardView: View {
                         lastUpdated: store.lastBalanceUpdate,
                         refreshError: store.balanceRefreshError,
                         isLoading: store.isRefreshingBalances,
+                        videoCompute: store.videoCompute,
+                        isVideoLoading: store.isRefreshingVideoCompute,
                         select: { id in
                             store.selectAccount(id)
                             store.setMode(.quota)
@@ -66,6 +68,15 @@ struct EnergyDashboardView: View {
                         now: store.clockNow
                     )
                     .transition(pageTransition)
+                } else if store.mode == .trends {
+                    TrendsDetailPanel(snapshot: store.insights, now: store.clockNow,
+                                      export: { format in store.exportInsights(format) })
+                    .transition(pageTransition)
+                } else if store.mode == .system {
+                    SystemDetailPanel(snapshot: store.systemSnapshot,
+                                      isLoading: store.isSystemSampling && store.systemSnapshot == nil,
+                                      error: store.systemError)
+                        .transition(pageTransition)
                 } else if EnergyPanelMode.intelModes.contains(store.mode) {
                     IntelDetailView(store: store, refresh: refresh)
                         .transition(pageTransition)
@@ -95,6 +106,8 @@ struct EnergyDashboardView: View {
         case .leaderboard: "OpenRouter"
         case .news: "公开资讯源"
         case .projects: "本地日志"
+        case .trends: "本机归档"
+        case .system: "本机实时"
         case .balance: "本机账户"
         case .pricing: "模型价格"
         default: "账户额度"

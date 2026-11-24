@@ -337,26 +337,58 @@ let hiddenWithUnconfigured = AccountVisibility.hiddenIDs(
     readings: [BalanceProvider.deepseek.unconfigured("未找到 DeepSeek API Key"),
                BalanceProvider.workbuddy.unconfigured("已在配置中关闭 WorkBuddy 读取")],
     runningClients: ["doubao", "workbuddy"], autoHide: true)
-check(hiddenWithUnconfigured == ["deepseek", "workbuddy"],
-      "unconfigured accounts leave the compact bar even while their client runs")
+check(hiddenWithUnconfigured == ["deepseek"],
+      "unconfigured server-side balances hide; a running client keeps its account visible")
 check(AccountVisibility.hiddenIDs(
     readings: [BalanceProvider.qwenwork.unconfigured("请先在千问办公客户端登录后重试")],
-    runningClients: ["qwenwork"], autoHide: true) == ["qwenwork"],
-    "signed-out 千问办公 hides even while its client is open")
+    runningClients: ["qwenwork"], autoHide: true).isEmpty,
+    "signed-out 千问办公 stays on the bar while its client is open")
 check(AccountVisibility.hiddenIDs(readings: [visibilityReadings[0]], runningClients: [], autoHide: true).isEmpty,
       "Codex is never hidden")
 check(AccountVisibility.hiddenIDs(
     readings: [BalanceProvider.gemini.placeholder()],
-    runningClients: [], autoHide: true).isEmpty,
-    "Gemini stays on the compact bar even when its app is closed")
-check(AccountVisibility.clientBundleIdentifiers["gemini"] == nil,
-      "Gemini has no client-running dependency")
+    runningClients: [], autoHide: true) == ["gemini"],
+    "Gemini leaves the compact bar while its app is closed")
+check(AccountVisibility.hiddenIDs(
+    readings: [BalanceProvider.gemini.placeholder()],
+    runningClients: ["gemini"], autoHide: true).isEmpty,
+    "Gemini returns to the compact bar while its app is running")
+check(AccountVisibility.clientBundleIdentifiers["gemini"] == "com.google.GeminiMacOS",
+      "Gemini follows its desktop app")
 check(AccountVisibility.clientBundleIdentifiers["doubao"] == "com.work.pc.doubao"
       && AccountVisibility.clientBundleIdentifiers["workbuddy"] == "com.tencent.workbuddy.mac"
       && AccountVisibility.clientBundleIdentifiers["qwenwork"] == "cn.qwenwork.desktop.mac"
       && AccountVisibility.clientBundleIdentifiers["qoder"] == "com.qodercn.app"
-      && AccountVisibility.clientBundleIdentifiers["trae"] == "cn.trae.app",
+      && AccountVisibility.clientBundleIdentifiers["trae"] == "cn.trae.app"
+      && AccountVisibility.clientBundleIdentifiers["grokbot"] == "com.anysphere.sand",
       "client bundle identifiers stay pinned to their desktop apps")
+check(AccountVisibility.hiddenIDs(
+    readings: [BalanceProvider.grokbot.failed("找不到 Grok Bot 活动账户，请先打开并登录 Grok Bot")],
+    runningClients: [], autoHide: true) == ["grokbot"],
+    "a closed Grok Bot client leaves the compact bar even after a failed read")
+check(AccountVisibility.hiddenIDs(
+    readings: [BalanceProvider.grokbot.failed("找不到 Grok Bot 活动账户")],
+    runningClients: ["grokbot"], autoHide: true).isEmpty,
+    "an open Grok Bot client keeps its account on the bar")
+// 每个 BalanceProvider 必须落在「客户端绑定」或「未登记客户端」其中一支，
+// 新增来源时不能只在 enum 里加一个 case 就忘了归属。
+let visibilityPolicyCoversEveryProvider = BalanceProvider.allCases.allSatisfy {
+    AccountVisibility.clientBundleIdentifiers[$0.id] != nil
+        || AccountVisibility.unmanagedProviderIDs.contains($0.id)
+}
+check(visibilityPolicyCoversEveryProvider,
+      "every balance provider is either client-bound or explicitly unmanaged")
+check(AccountVisibility.unmanagedProviderIDs.contains("zcode"),
+      "ZCode stays unmanaged: its desktop app is not installed and its quota reads over HTTPS")
+check(AccountVisibility.hiddenIDs(
+    readings: [BalanceProvider.zcode.unconfigured("ZCode 当前没有生效中的套餐")],
+    runningClients: [], autoHide: true) == ["zcode"],
+    "an unconfigured ZCode still hides")
+check(AccountVisibility.autoHideMenuToolTip.contains("Grok Bot")
+      && AccountVisibility.autoHideMenuToolTip.contains("豆包")
+      && AccountVisibility.autoHideMenuToolTip.contains("DeepSeek")
+      && AccountVisibility.autoHideMenuToolTip.contains("ZCode"),
+      "the menu tooltip lists every covered account, not a stale hand-written five")
 check(AccountVisibility.hiddenIDs(
     readings: [BalanceProvider.qoder.placeholder(), BalanceProvider.trae.placeholder()],
     runningClients: [], autoHide: true) == ["qoder", "trae"],

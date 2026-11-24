@@ -76,9 +76,19 @@ struct BalanceWindowReading: Identifiable, Equatable {
     /// value, so the compact cell can surface the other window as a second line.
     /// Filled with the current (shortest) window, e.g. 5h over 7d.
     var isPrimary: Bool = false
+    /// The window's real length in minutes, whenever the source states it
+    /// (Codex reports 300 / 10_080; other sources map their own window ids).
+    /// Pace and cross-account switching must use this instead of a fixed 5-hour
+    /// assumption — nil means "unknown", never "assume 5 hours".
+    var durationMins: Int? = nil
 
     /// Compact label for the 5-hour / 7-day windows, e.g. "5h", "7d".
     var shortTag: String {
+        if let minutes = durationMins, minutes > 0 {
+            if minutes < 24 * 60 { return "\(max(1, Int((Double(minutes) / 60).rounded())))h" }
+            if minutes % (24 * 60) == 0 { return "\(minutes / (24 * 60))d" }
+            return "\(Int((Double(minutes) / (24 * 60)).rounded()))d"
+        }
         if title.contains("当前时段") { return "5h" }
         let digits = title.filter(\.isNumber)
         if title.contains("小时") { return "\(digits.isEmpty ? "5" : digits)h" }
@@ -283,7 +293,8 @@ extension BalanceReading {
                 guard let value = window.remainingPercent else { return nil }
                 return BalanceWindowReading(
                     id: window.id, title: window.title, remainingPercent: value,
-                    resetAt: window.resetsAt, isPrimary: window.id == limit.id
+                    resetAt: window.resetsAt, isPrimary: window.id == limit.id,
+                    durationMins: window.windowDurationMins
                 )
             }
         return BalanceReading(
@@ -294,7 +305,8 @@ extension BalanceReading {
             percent: percent,
             windows: windows.isEmpty
                 ? [BalanceWindowReading(id: limit.id, title: limit.title,
-                                        remainingPercent: percent, resetAt: limit.resetsAt, isPrimary: true)]
+                                        remainingPercent: percent, resetAt: limit.resetsAt, isPrimary: true,
+                                        durationMins: limit.windowDurationMins)]
                 : windows,
             state: pool.contains(where: { $0.remainingPercent == nil }) ? .stale("部分额度窗口未知，请刷新") : .ok,
             sourceURL: nil, updatedAt: now

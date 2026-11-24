@@ -3,6 +3,8 @@
 .build-local/
 .build-verify/
 .build-26/
+.build-rctest/
+.build-release/
 .tmp-build/
 dist/
 qa/
@@ -20,5 +22,6 @@ __pycache__/
 .cache/
 .dumate/
 
-# Generated model leaderboard reports
-reports/
+# Generated model leaderboard reports (hand-written competitive analysis is kept in git)
+reports/*
+!reports/竞品分析与优化清单-2026-11-08.md

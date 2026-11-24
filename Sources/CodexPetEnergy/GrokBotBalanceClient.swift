@@ -184,7 +184,10 @@ enum GrokBotUsageParser {
             detail: details.joined(separator: " · "), percent: remaining,
             usedText: String(BalanceFormatting.percent(used)),
             windows: [BalanceWindowReading(id: "included", title: unified ? "本周额度" : "本期额度",
-                                          remainingPercent: remaining, resetAt: reset, isPrimary: true)],
+                                          remainingPercent: remaining, resetAt: reset, isPrimary: true,
+                                          // Only the unified plan states a weekly cycle; a legacy
+                                          // "本期" window must stay unknown rather than borrow 7 days.
+                                          durationMins: unified ? 10_080 : nil)],
             state: .ok, sourceURL: unified ? URL(string: "https://grok.com/dashboard") : BalanceProvider.grokbot.sourceURL, updatedAt: now,
             numericValue: remainingRaw, numericUsedValue: used, currency: "percent",
             sourceIdentity: sourceIdentity, lastAttemptAt: now,

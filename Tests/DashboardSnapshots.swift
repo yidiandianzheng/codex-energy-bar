@@ -85,7 +85,30 @@ import SwiftUI
                 ]
                 store.applyNews(NewsSnapshot(items: scenario == "errors" ? [] : demoNews, checkedAt: now,
                                              failures: scenario == "errors" ? NewsSource.allCases.map(\.title) : ["The Verge AI"]))
-                for mode in CommandLine.arguments.contains("--projects-only") ? [EnergyPanelMode.projects] : [EnergyPanelMode.balance, .quota, .projects, .radar, .pricing, .leaderboard, .news] {
+                // 系统页演示数据：数值与应用名全是合成样本，不含任何真实进程、路径或 PID。
+                let systemBroken = scenario == "errors"
+                let demoApplications = [
+                    SystemApplicationMetrics(id: "演示浏览器", displayName: "演示浏览器", processCount: 8, cpuPercent: 24.6, memoryBytes: 2_400_000_000, watts: 3.4),
+                    SystemApplicationMetrics(id: "演示编辑器", displayName: "演示编辑器", processCount: 5, cpuPercent: 12.8, memoryBytes: 1_600_000_000, watts: 1.9),
+                    SystemApplicationMetrics(id: "演示播放器", displayName: "演示播放器", processCount: 1, cpuPercent: 6.2, memoryBytes: 780_000_000, watts: 0.42),
+                    SystemApplicationMetrics(id: "演示终端", displayName: "演示终端", processCount: 3, cpuPercent: 2.1, memoryBytes: 210_000_000, watts: 0.03),
+                    SystemApplicationMetrics(id: "演示守护", displayName: "演示守护", processCount: 12, cpuPercent: 0.4, memoryBytes: 96_000_000, watts: nil),
+                    SystemApplicationMetrics(id: "演示长名称应用 · 用于检查换行与截断", displayName: "演示长名称应用 · 用于检查换行与截断", processCount: 2, cpuPercent: 0.1, memoryBytes: 48_000_000, watts: 0.008)
+                ]
+                store.applySystemSnapshot(SystemMetricsSnapshot(
+                    sampledAt: now,
+                    cpu: SystemCPUMetrics(usedPercent: systemBroken ? nil : (scenario == "long-values" ? 99.4 : 42),
+                                          totalCoreCount: 10, activeCoreCount: 8, load1Minute: systemBroken ? nil : 3.52),
+                    memory: SystemMemoryMetrics(usedBytes: systemBroken ? nil : 11_400_000_000, totalBytes: 16_000_000_000),
+                    disk: SystemDiskMetrics(usedBytes: 412_300_000_000, totalBytes: scenario == "long-values" ? 500_000_000_000 : 1_000_000_000_000),
+                    network: SystemNetworkMetrics(downBytesPerSecond: systemBroken ? nil : 12_400_000,
+                                                  upBytesPerSecond: systemBroken ? nil : 860_000),
+                    thermal: SystemThermalMetrics(level: systemBroken ? .unavailable : .fair, isLowPowerMode: scenario == "stale"),
+                    power: SystemPowerMetrics(hasBattery: true, chargePercent: systemBroken ? nil : 78, isCharging: true, isAvailable: !systemBroken),
+                    processEnergy: SystemProcessEnergyMetrics(totalWatts: systemBroken ? nil : 5.8, readableProcessCount: systemBroken ? 0 : 412),
+                    applications: systemBroken ? [] : demoApplications,
+                    note: systemBroken ? SystemMetricsLogic.partialNote(missingCount: 4) : nil))
+                for mode in CommandLine.arguments.contains("--projects-only") ? [EnergyPanelMode.projects] : [EnergyPanelMode.balance, .quota, .projects, .trends, .system, .radar, .pricing, .leaderboard, .news] {
                     for account in mode == .quota ? ["codex", "deepseek", "gemini", "doubao", "workbuddy", "workbuddyintl", "dumate", "qwenwork", "qoder", "trae"] : ["codex"] {
                         store.setMode(mode); store.selectAccount(account)
                         let root = VStack(spacing: 0) {

@@ -1,6 +1,8 @@
 enum EnergyPanelMode: String, Hashable {
     case compact
     case projects
+    case trends
+    case system
     case quota
     case balance
     case radar
@@ -15,6 +17,8 @@ enum EnergyPanelMode: String, Hashable {
         switch self {
         case .compact: "算力环"
         case .projects: "今日用量"
+        case .trends: "使用趋势"
+        case .system: "系统"
         case .quota: "账户"
         case .balance: "总览"
         case .radar: "重置雷达"
@@ -28,6 +32,8 @@ enum EnergyPanelMode: String, Hashable {
         switch self {
         case .compact: "gauge.with.dots.needle.50percent"
         case .projects: "chart.bar.xaxis"
+        case .trends: "chart.bar"
+        case .system: "cpu"
         case .quota: "person.crop.circle"
         case .balance: "square.grid.2x2"
         case .radar: "dot.radiowaves.left.and.right"
@@ -43,6 +49,8 @@ enum DashboardTab: String, CaseIterable, Identifiable {
     case balance
     case quota
     case projects
+    case trends
+    case system
     case pricing
     case intel
 
@@ -53,6 +61,8 @@ enum DashboardTab: String, CaseIterable, Identifiable {
         case .balance: "总览"
         case .quota: "账户"
         case .projects: "用量"
+        case .trends: "趋势"
+        case .system: "系统"
         case .pricing: "省钱灯"
         case .intel: "情报"
         }
@@ -63,6 +73,8 @@ enum DashboardTab: String, CaseIterable, Identifiable {
         case .balance: "square.grid.2x2"
         case .quota: "person.crop.circle"
         case .projects: "chart.bar.xaxis"
+        case .trends: "chart.bar"
+        case .system: "cpu"
         case .pricing: "yensign.circle"
         case .intel: "binoculars"
         }
@@ -73,6 +85,8 @@ enum DashboardTab: String, CaseIterable, Identifiable {
         case .balance: .balance
         case .quota: .quota
         case .projects: .projects
+        case .trends: .trends
+        case .system: .system
         case .pricing: .pricing
         case .intel: .radar
         }
@@ -83,6 +97,8 @@ enum DashboardTab: String, CaseIterable, Identifiable {
         case .balance: .balance
         case .quota: .quota
         case .projects: .projects
+        case .trends: .trends
+        case .system: .system
         case .pricing: .pricing
         case .radar, .leaderboard, .news: .intel
         case .compact: .balance

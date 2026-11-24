@@ -111,7 +111,8 @@ struct BreakReminderCard: View {
     }
 }
 
-private struct BreakCardButton: View {
+/// 浮卡右下角的胶囊按钮。休息卡与算力提醒卡共用这一颗，样式只在这里写一遍。
+struct BreakCardButton: View {
     let title: String
     var prominent = false
     let action: () -> Void

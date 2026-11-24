@@ -79,7 +79,7 @@ struct CompactEnergyBar: View {
         }
     }
 
-    /// The Mini bar only renders the first six accounts. A recommendation that
+    /// The Mini bar only renders the first twelve accounts. A recommendation that
     /// points at a hidden account is recomputed from the visible set so the
     /// strip never recommends an account the grid cannot show.
     static func effectiveAdvice(for readings: [BalanceReading], fallback: UsageAdvice,

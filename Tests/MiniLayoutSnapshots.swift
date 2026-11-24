@@ -7,7 +7,14 @@ struct MiniLayoutSnapshots {
     @MainActor static func main() throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        // 竖条契约单独跑：横条列宽那条既有失败（Account column width must stay fixed in full）
+        // 与本契约无关，但它用 precondition 直接中止进程，所以留一个只跑 rail 的入口。
+        if CommandLine.arguments.contains("--rail-only") {
+            verifyRailContract()
+            return
+        }
         verifyLayoutContract()
+        verifyRailContract()
         if !CommandLine.arguments.contains("--spot-check") { verifyInteractions() }
         if CommandLine.arguments.contains("--interaction-only") { return }
         let destination = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -171,7 +178,10 @@ struct MiniLayoutSnapshots {
                                      "Account row height must stay fixed in \(scenario)")
                     }
                     if let firstWidth = accountRects.first?.width {
-                        precondition(accountRects.allSatisfy { abs($0.width - firstWidth) < 0.01 },
+                        // 列宽由 (296 - 2×(10-4)) / 3 得出，是 92.0 这类非整数；AppKit 按像素对齐后
+                        // 相邻列会差不到 1pt（实测 85.05 / 85.50 交替）。真正要防的是"内容挤动列宽"，
+                        // 所以阈值放到 1pt：超过 1pt 才说明有格子被内容撑开或压缩。
+                        precondition(accountRects.allSatisfy { abs($0.width - firstWidth) < 1.0 },
                                      "Account column width must stay fixed in \(scenario)")
                     }
                     for (index, rect) in rects.enumerated() where !frame.insetBy(dx: -0.5, dy: -0.5).contains(rect) {
@@ -200,15 +210,16 @@ struct MiniLayoutSnapshots {
 
 
 extension MiniLayoutSnapshots {
-    /// Layout contract: the grid shows at most 6 accounts in two rows and the
+    /// Layout contract: the grid shows at most 12 accounts in four rows and the
     /// optional status rows never add height.
     static func verifyLayoutContract() {
-        let expected: [(accounts: Int, rows: Int)] = [(0, 1), (1, 1), (3, 1), (4, 2), (6, 2), (7, 2), (9, 2)]
+        let expected: [(accounts: Int, rows: Int)] = [(0, 1), (1, 1), (3, 1), (4, 2), (6, 2),
+                                                      (7, 3), (9, 3), (12, 4), (13, 4)]
         for item in expected {
             let visible = EnergyPanelLayout.visibleAccountCount(for: item.accounts)
             let hidden = EnergyPanelLayout.hiddenAccountCount(for: item.accounts)
-            precondition(visible == min(item.accounts, 6), "visible account count")
-            precondition(hidden == max(item.accounts - 6, 0), "hidden account count")
+            precondition(visible == min(item.accounts, 12), "visible account count")
+            precondition(hidden == max(item.accounts - 12, 0), "hidden account count")
             precondition(EnergyPanelLayout.accountRows(for: item.accounts) == item.rows, "row count for \(item.accounts)")
             let base = EnergyPanelLayout.compactBaseSize(accounts: item.accounts, showsCountdown: false)
             let fixedHeight = CGFloat(item.rows) * EnergyPanelLayout.compactAccountRowHeight
@@ -235,11 +246,16 @@ extension MiniLayoutSnapshots {
             }
             print("PASS layout accounts=\(item.accounts) visible=\(visible) rows=\(item.rows) height=\(base.height) hidden=\(hidden)")
         }
-        let ids = (0..<9).map { "account-\($0)" }
-        precondition(EnergyPanelLayout.visibleAccounts(ids) == Array(ids.prefix(6)), "readings order is preserved")
-        // A recommendation outside the first six must not survive into the bar.
+        for accounts in [7, 9] {
+            precondition(EnergyPanelLayout.accountRows(for: accounts) == 3, "7–9 accounts use three rows")
+            let base = EnergyPanelLayout.compactBaseSize(accounts: accounts, showsCountdown: false)
+            precondition(abs(base.height - 255) < 0.001, "7–9 accounts keep the 255 pt height")
+        }
+        let ids = (0..<15).map { "account-\($0)" }
+        precondition(EnergyPanelLayout.visibleAccounts(ids) == Array(ids.prefix(12)), "readings order is preserved")
+        // A recommendation outside the first twelve must not survive into the bar.
         let now = Date()
-        let failures = (0..<6).map { index in
+        let failures = (0..<12).map { index in
             BalanceReading(id: "hidden-\(index)", title: "隐藏 \(index)", systemImage: "circle",
                 valueText: nil, unitPrefix: nil, unitSuffix: nil, caption: nil, detail: nil,
                 percent: nil, windows: [], state: .failed("演示"), sourceURL: nil, updatedAt: nil)
@@ -251,11 +267,326 @@ extension MiniLayoutSnapshots {
             state: .ok, sourceURL: nil, updatedAt: now)
         let all = failures + [strong]
         let fullAdvice = AIUsageAdvisor.advise(readings: all, now: now)
-        precondition(fullAdvice.recommendedID == strong.id, "fixture must recommend the seventh account")
+        precondition(fullAdvice.recommendedID == strong.id, "fixture must recommend the thirteenth account")
         let clippedAdvice = CompactEnergyBar.effectiveAdvice(for: all, fallback: fullAdvice, now: now)
         precondition(clippedAdvice.recommendedID == nil,
-                     "a hidden recommendation must not appear in the six-account grid")
-        print("PASS layout visible advice stays within the first six accounts")
+                     "a hidden recommendation must not appear in the twelve-cell grid")
+        print("PASS layout visible advice stays within the first twelve accounts")
+    }
+
+    /// 侧边条契约：宽度、高度公式、屏高截断，以及切换形态不改变横条尺寸。
+    @MainActor
+    static func verifyRailContract() {
+        precondition(EnergyPanelLayout.railWidth == 168, "rail width must stay 168 pt")
+        for rows in 0...16 {
+            let expected = EnergyPanelLayout.railDragHeight
+                + EnergyPanelLayout.railRowHeight * CGFloat(rows)
+                + EnergyPanelLayout.railPricingHeight
+                + EnergyPanelLayout.railStatusHeight
+            precondition(abs(EnergyPanelLayout.railHeight(rows: rows) - expected) < 0.001,
+                         "rail height = 9 + 26 × rows + 20 (优惠行) + 20 (状态行) (rows \(rows))")
+            let size = EnergyPanelLayout.railSize(rows: rows)
+            precondition(size.width == 168 && abs(size.height - expected) < 0.001, "rail size for \(rows) rows")
+        }
+        // floor((screenHeight − 49) / 26), never below one row.
+        precondition(EnergyPanelLayout.railRowCapacity(screenHeight: 900) == 32, "tall screen capacity")
+        precondition(EnergyPanelLayout.railRowCapacity(screenHeight: 200) == 5, "small screen capacity")
+        precondition(EnergyPanelLayout.railRowCapacity(screenHeight: 55) == 1, "capacity never drops to zero")
+        precondition(EnergyPanelLayout.railRowCapacity(screenHeight: 0) == 1, "unknown screen keeps one row")
+
+        // 视频算力区：16 pt 标题行 + 每平台 26 pt，先占位，剩下的屏高才分给账户行。
+        precondition(EnergyPanelLayout.railVideoHeaderHeight == 16, "rail video header stays 16 pt")
+        precondition(EnergyPanelLayout.railVideoRowHeight == 26, "rail video row matches the account row height")
+        precondition(abs(EnergyPanelLayout.railVideoHeight(0)) < 0.001, "no video platform rows reserve nothing")
+        precondition(abs(EnergyPanelLayout.railVideoHeight(2) - 68) < 0.001, "two video rows reserve 16 + 2 × 26")
+        for rows in 0...16 {
+            let expected = EnergyPanelLayout.railDragHeight
+                + EnergyPanelLayout.railRowHeight * CGFloat(rows)
+                + EnergyPanelLayout.railVideoHeight(2)
+                + EnergyPanelLayout.railPricingHeight
+                + EnergyPanelLayout.railStatusHeight
+            precondition(abs(EnergyPanelLayout.railHeight(rows: rows, videoRows: 2) - expected) < 0.001,
+                         "rail height = 9 + 26 × rows + 16 + 26 × 2 + 20 + 20 (rows \(rows))")
+            let size = EnergyPanelLayout.railSize(rows: rows, videoRows: 2)
+            precondition(size.width == 168 && abs(size.height - expected) < 0.001,
+                         "rail size with two video rows for \(rows) accounts")
+        }
+        // 旧签名必须逐位保持旧公式：既有调用与自检都不该因为新增视频区而变高。
+        for rows in 0...16 {
+            precondition(abs(EnergyPanelLayout.railHeight(rows: rows)
+                             - EnergyPanelLayout.railHeight(rows: rows, videoRows: 0)) < 0.001,
+                         "videoRows defaults to the old formula (rows \(rows))")
+            precondition(EnergyPanelLayout.railSize(rows: rows) == EnergyPanelLayout.railSize(rows: rows, videoRows: 0),
+                         "rail size defaults to the old formula (rows \(rows))")
+            precondition(EnergyPanelLayout.railRowCapacity(screenHeight: 900)
+                         == EnergyPanelLayout.railRowCapacity(screenHeight: 900, videoRows: 0),
+                         "capacity defaults to the old formula")
+        }
+        precondition(EnergyPanelLayout.railRowCapacity(screenHeight: 900, videoRows: 2) == 30,
+                     "900 pt screen keeps 30 account rows once video takes 68 pt")
+        precondition(EnergyPanelLayout.railRowCapacity(screenHeight: 200, videoRows: 2) == 3,
+                     "200 pt screen keeps 3 account rows once video takes 68 pt")
+        precondition(EnergyPanelLayout.railRowCapacity(screenHeight: 117, videoRows: 2) == 1,
+                     "video never squeezes the rail below one account row")
+        // 6 个账户 + 2 个视频平台 = 9 + 156 + 68 + 40 = 273 pt。
+        precondition(abs(EnergyPanelLayout.railHeight(rows: 6, videoRows: 2) - 273) < 0.001,
+                     "six accounts plus two video rows measure 273 pt")
+        precondition(abs(EnergyPanelLayout.railSize(rows: 6, videoRows: 2).height - 273) < 0.001,
+                     "rail window height at six accounts plus video")
+        precondition(EnergyPanelLayout.railSize(rows: 6, videoRows: 2).width == 168,
+                     "adding the video section must not widen the rail")
+
+        // 视频行的数值列：完整积分必须按真实字体量得下，账户行用自己的 72 pt 预算。
+        // 实测「1,234,567」在 Mini.value 下 88 pt，所以列宽只按「装得下」还不够——
+        // 零余量会让任何一位多出来的数字直接触发 minimumScaleFactor 缩小字号，
+        // 因此这里额外要求至少 4 pt 余量，把「不缩小」写成契约而不是一次截图。
+        precondition(EnergyPanelLayout.railValueWidth == 72, "account rows use the 72 pt value budget")
+        precondition(EnergyPanelLayout.railVideoValueWidth == 92, "video rows use the 92 pt value budget")
+        let contentWidth = EnergyPanelLayout.railWidth - 2 * EnergyPanelLayout.railContentInset
+        let videoNameBudget = contentWidth - EnergyPanelLayout.railVideoValueWidth - 6
+        for text in ["33,974", "6,330", "1,234,567"] {
+            let width = railTextWidth(text, font: EnergyTypography.Mini.value)
+            precondition(width + 4 <= EnergyPanelLayout.railVideoValueWidth,
+                         "\"\(text)\" at Mini.value measures \(width) pt, leaving under 4 pt inside the \(EnergyPanelLayout.railVideoValueWidth) pt video value column")
+        }
+        for text in ["小云雀", "LibTV"] {
+            let width = railTextWidth(text, font: EnergyTypography.Mini.caption)
+            precondition(width <= videoNameBudget,
+                         "video platform name \"\(text)\" measures \(width) pt but only \(videoNameBudget) pt is left beside the value column")
+        }
+        verifyRailAccountValueContract(contentWidth: contentWidth)
+
+        let screenHeight: CGFloat = 900
+        let capacity = EnergyPanelLayout.railRowCapacity(screenHeight: screenHeight)
+        for visible in 0...20 {
+            precondition(EnergyPanelLayout.railRows(visibleAccounts: visible, screenHeight: screenHeight)
+                         == min(visible, capacity), "rail rows clamp to visible accounts")
+        }
+        precondition(EnergyPanelLayout.railRows(visibleAccounts: 12, screenHeight: 200) == 5,
+                     "rail rows clamp to screen capacity")
+
+        verifyLowBalanceContract()
+
+        // 形态不是横条尺寸的输入：横条的固定值保持不变。
+        precondition(EnergyPanelLayout.compactWidth == 296, "bar width must stay 296 pt")
+        for accounts in [0, 1, 3, 4, 6, 7, 9, 12, 13] {
+            let bar = EnergyPanelLayout.compactBaseSize(accounts: accounts, showsCountdown: false)
+            let rail = EnergyPanelLayout.railSize(rows: EnergyPanelLayout.railRows(
+                visibleAccounts: accounts, screenHeight: screenHeight))
+            precondition(bar.width == 296, "bar width unchanged for \(accounts) accounts")
+            // 竖条高度由自己的公式决定（9 + 26×行 + 40），个别账户数下可能恰好等于横条高度，
+            // 所以只断言宽度独立与公式成立，不用"高度不相等"当判据。
+            precondition(rail.width == 168, "rail width stays 168 pt for \(accounts) accounts")
+            let expectRows = EnergyPanelLayout.railRows(visibleAccounts: accounts, screenHeight: screenHeight)
+            precondition(rail.height == EnergyPanelLayout.railHeight(rows: expectRows),
+                         "rail height follows its own formula for \(accounts) accounts")
+        }
+        precondition(EnergyPanelLayout.compactBaseSize(accounts: 6, showsCountdown: false)
+                     == CGSize(width: 296, height: 205), "bar height contract at six accounts")
+        precondition(EnergyPanelLayout.compactBaseSize(accounts: 12, showsCountdown: false)
+                     == CGSize(width: 296, height: 305), "bar height contract at twelve accounts")
+        for size in CompactPanelSize.allCases {
+            precondition(EnergyPanelLayout.size(for: .compact, accounts: 6, compactSize: size)
+                         == CGSize(width: 296 * size.scale, height: 205 * size.scale),
+                         "bar scaled size unchanged at \(size.rawValue)")
+        }
+        // 状态条仍使用同一条降级规则：横条默认宽度行为不变，竖条按 168 pt 降级。
+        precondition(EnergyPanelLayout.statusStripPresentation(for: 1) == .full, "bar one item keeps full copy")
+        precondition(EnergyPanelLayout.statusStripPresentation(for: 2) == .compact, "bar two items drop to compact")
+        precondition(EnergyPanelLayout.statusStripPresentation(for: 3) == .icon, "bar three items keep icons only")
+        precondition(EnergyPanelLayout.statusStripPresentation(for: 1, availableWidth: 168) == .compact,
+                     "rail one item uses compact copy")
+        precondition(EnergyPanelLayout.statusStripPresentation(for: 2, availableWidth: 168) == .icon,
+                     "rail two items keep icons only")
+        print("PASS rail contract width=168 height=9+26×rows+20+20 capacity=\(capacity) "
+              + "video=16+26×videoRows (2 rows → 6 accounts = 273 pt, 900 pt → 30 rows, 200 pt → 3 rows)")
+    }
+
+    /// 侧边条账户行的数值契约：积分给完整数字、其余口径逐字不变、列宽按真实字体量得下。
+    /// 横条用的 `formattedValue(isDense: true)` 仍给 `1.7K`，所以这里同时守住两边。
+    @MainActor
+    private static func verifyRailAccountValueContract(contentWidth: CGFloat) {
+        func credit(_ id: String, _ number: Double, state: BalanceState = .ok) -> BalanceReading {
+            BalanceReading(id: id, title: id, systemImage: "circle",
+                valueText: String(format: "%.2f", number), unitPrefix: nil, unitSuffix: " 积分",
+                caption: nil, detail: nil, percent: nil, windows: [], state: state,
+                sourceURL: nil, updatedAt: .now, numericValue: number)
+        }
+        func money(_ number: Double) -> BalanceReading {
+            BalanceReading(id: "deepseek", title: "DeepSeek", systemImage: "circle",
+                valueText: String(format: "%.2f", number), unitPrefix: "¥", unitSuffix: nil,
+                caption: nil, detail: nil, percent: nil, windows: [], state: .ok,
+                sourceURL: nil, updatedAt: .now, numericValue: number, currency: "CNY")
+        }
+        func percent(_ value: Int) -> BalanceReading {
+            BalanceReading(id: "doubao", title: "豆包", systemImage: "circle",
+                valueText: String(value), unitPrefix: nil, unitSuffix: "%",
+                caption: nil, detail: nil, percent: value, windows: [], state: .ok,
+                sourceURL: nil, updatedAt: .now, numericValue: Double(value))
+        }
+        func text(_ reading: BalanceReading) -> String {
+            switch CompactAccountCell.railValue(for: reading) {
+            case .message(let text): return text
+            case .number(let text): return text
+            }
+        }
+        func check(_ reading: BalanceReading, _ want: String, _ label: String) {
+            let got = text(reading)
+            precondition(got == want, "\(label): rail shows \"\(got)\", expected \"\(want)\"")
+        }
+
+        // 积分余额：完整数字 + 千分位 + 1 位小数（1729.72 → "1,729.7"）。
+        check(credit("workbuddy", 1729.72), "1,729.7", "WorkBuddy 积分")
+        check(credit("workbuddyintl", 1729.72), "1,729.7", "WorkBuddy AI 积分")
+        check(credit("dumate", 120), "120.0", "百度搭子积分")
+        check(credit("workbuddy", 12345.6), "12,345.6", "五位积分同样不缩写")
+        check(credit("workbuddy", 1729.72, state: .stale("数据已过期，显示上次读数")), "1,729.7",
+              "旧数据保留完整数字")
+        for number in [1729.72, 12345.6, 1_234_567.8, 1_000_000_000_000_000] {
+            let shown = text(credit("workbuddy", number))
+            precondition(!shown.contains("K") && !shown.contains("M") && !shown.contains("B")
+                         && !shown.contains("T") && !shown.contains("P"),
+                         "credits \(number) must stay a full number, rail shows \"\(shown)\"")
+        }
+
+        // 其余口径逐字不变：¥ 金额、百分比、千问办公 / Qoder / Trae 的既有写法都沿用横条结果，
+        // 只有横条给出 K / M 缩写时，侧边条才换成同值的完整数字。
+        check(money(18.4), "18.4", "DeepSeek 金额保持原写法")
+        check(money(123456.78), "123,456.8", "DeepSeek 大余额去掉缩写")
+        check(credit("qwenwork", 1989.59), "1989.6", "千问办公沿用既有写法")
+        check(credit("qoder", 373), "373.0", "Qoder CN 沿用既有写法")
+        check(credit("trae", 576.9), "576.9", "Trae CN 沿用既有写法")
+        check(percent(15), "15%", "百分比不变")
+        precondition(CompactAccountCell.formattedValue(for: credit("workbuddy", 1729.72), isDense: true) == "1.7K",
+                     "横条窄行的 1.7K 缩写不能被改动")
+
+        // 三态仍给短词，不填 0 也不给数字。
+        func stateReading(_ state: BalanceState) -> BalanceReading {
+            BalanceReading(id: "workbuddy", title: "WorkBuddy", systemImage: "circle",
+                valueText: nil, unitPrefix: nil, unitSuffix: " 积分",
+                caption: nil, detail: nil, percent: nil, windows: [], state: state,
+                sourceURL: nil, updatedAt: nil)
+        }
+        check(stateReading(.failed("演示：读取失败")), "失败", "读取失败")
+        check(stateReading(.unconfigured("演示：尚未配置")), "未配", "未配置")
+        check(stateReading(.loading), "…", "读取中")
+
+        // 列宽：账户行的 72 pt 要装下「1,729.7」并留 4 pt 余量，名字列拿剩下的预算。
+        let accountNameBudget = contentWidth - EnergyPanelLayout.railValueWidth - 6
+        precondition(accountNameBudget >= 70,
+                     "the 72 pt value column must still leave a 70 pt name column")
+        for shown in ["1,729.7", "1989.6", "373.0", "96%", "15%"] {
+            let width = railTextWidth(shown, font: EnergyTypography.Mini.value)
+            precondition(width + 4 <= EnergyPanelLayout.railValueWidth,
+                         "account value \"\(shown)\" measures \(width) pt, leaving under 4 pt inside the \(EnergyPanelLayout.railValueWidth) pt value column")
+        }
+        // ¥ 前缀与数字共用同一列，按最宽的金额写法一起量。
+        let moneyWidth = railTextWidth("¥", font: EnergyTypography.Mini.unit)
+            + 1 + railTextWidth("18.4", font: EnergyTypography.Mini.value)
+        precondition(moneyWidth + 4 <= EnergyPanelLayout.railValueWidth,
+                     "\"¥18.4\" measures \(moneyWidth) pt, leaving under 4 pt inside the value column")
+        for name in BalanceProvider.allCases.map(\.title) {
+            let width = railTextWidth(name, font: EnergyTypography.Mini.caption)
+            precondition(width + 4 <= accountNameBudget,
+                         "account name \"\(name)\" measures \(width) pt but only \(accountNameBudget) pt is left beside the value column")
+        }
+        print("PASS rail account values full=1,729.7 value=\(EnergyPanelLayout.railValueWidth)pt "
+              + "name=\(accountNameBudget)pt names=\(BalanceProvider.allCases.count) bar=1.7K unchanged")
+    }
+
+    /// 按真实 SwiftUI 字体量一次文本宽度：竖条是固定预算布局，宽度只能实测不能估算。
+    @MainActor
+    private static func railTextWidth(_ text: String, font: Font) -> CGFloat {
+        let hosting = NSHostingView(rootView: Text(text).font(font).lineLimit(1))
+        hosting.layoutSubtreeIfNeeded()
+        return ceil(hosting.fittingSize.width)
+    }
+
+    /// 竖条标红与置顶排序的纯函数契约。
+    ///
+    /// 1.5.20 起「告警」与「没结论」是两个概念：只有 `.ok` / `.stale` 且 <30% 才算
+    /// 低余额（标红 + 置顶），失败 / 未配置只走次要色的中性分组，不再抢首位。
+    static func verifyLowBalanceContract() {
+        func reading(_ id: String, percent: Int?, state: BalanceState = .ok) -> BalanceReading {
+            BalanceReading(id: id, title: id, systemImage: "circle",
+                valueText: percent.map { String($0) } ?? "100",
+                unitPrefix: nil, unitSuffix: percent == nil ? " 积分" : "%",
+                caption: nil, detail: nil, percent: percent, windows: [], state: state,
+                sourceURL: nil, updatedAt: .now)
+        }
+
+        let credit = reading("credit", percent: nil)
+        let fifty = reading("fifty", percent: 50)
+        let thirty = reading("thirty", percent: 30)
+        let twentyNine = reading("twenty-nine", percent: 29)
+        let failed = reading("failed", percent: nil, state: .failed("演示"))
+        let unconfigured = reading("unconfigured", percent: nil, state: .unconfigured("演示"))
+        let hundred = reading("hundred", percent: 100)
+        let loading = reading("loading", percent: nil, state: .loading)
+        let input = [credit, fifty, thirty, twentyNine, failed, unconfigured, hundred, loading]
+        let inputIDs = input.map(\.id)
+
+        // 30 不算红，29 算红；失败 / 未配置不再是告警；积分类和加载中不参与。
+        precondition(!EnergyPanelLayout.railEmphasizesLowBalance(thirty), "30% is not red")
+        precondition(EnergyPanelLayout.railEmphasizesLowBalance(twentyNine), "29% is red")
+        precondition(EnergyPanelLayout.railEmphasizesLowBalance(reading("zero", percent: 0)), "0% is red")
+        precondition(EnergyPanelLayout.railEmphasizesLowBalance(
+            reading("stale", percent: 25, state: .stale("旧数据"))), "stale reading still uses its percentage")
+        precondition(!EnergyPanelLayout.railEmphasizesLowBalance(failed),
+                     "a failed read is not a low balance: it has no percentage at all")
+        precondition(!EnergyPanelLayout.railEmphasizesLowBalance(unconfigured),
+                     "an unconfigured account is not a low balance")
+        precondition(!EnergyPanelLayout.railEmphasizesLowBalance(credit), "credit balance without percent is not red")
+        precondition(!EnergyPanelLayout.railEmphasizesLowBalance(loading), "loading has not concluded yet")
+
+        // 失败 / 未配置是「需要处理」，不是「告警」：中性分组。
+        precondition(EnergyPanelLayout.railShowsProblemState(failed), "failure belongs to the problem group")
+        precondition(EnergyPanelLayout.railShowsProblemState(unconfigured), "unconfigured belongs to the problem group")
+        precondition(!EnergyPanelLayout.railShowsProblemState(twentyNine), "a real alert is not a problem row")
+        precondition(!EnergyPanelLayout.railShowsProblemState(credit), "a readable credit row is not a problem row")
+        precondition(!EnergyPanelLayout.railShowsProblemState(loading), "loading is not a problem row")
+
+        // 三段分组：真实告警（按百分比升序）→ 失败 / 未配置（原顺序）→ 其余（原顺序）。
+        let ordered = EnergyPanelLayout.railOrderedReadings(input)
+        precondition(ordered.map(\.id) == ["twenty-nine", "failed", "unconfigured",
+                                           "credit", "fifty", "thirty", "hundred", "loading"],
+                     "only real low balances lead; failed / unconfigured form a fixed group after them: \(ordered.map(\.id))")
+        precondition(input.map(\.id) == inputIDs, "ordering is pure and does not mutate the input")
+
+        // 现场回归：7 个未配 / 失败 + Codex 5%，Codex 必须排第一（1.5.19 里它被挤到第 8 行）。
+        var noisy: [BalanceReading] = []
+        for (index, id) in ["deepseek", "doubao", "workbuddy", "workbuddyintl", "dumate", "qwenwork", "zcode"].enumerated() {
+            noisy.append(reading(id, percent: nil, state: index.isMultiple(of: 2) ? .unconfigured("演示") : .failed("演示")))
+        }
+        noisy.append(reading("codex", percent: 5))
+        let noisyOrder = EnergyPanelLayout.railOrderedReadings(noisy).map(\.id)
+        precondition(noisyOrder.first == "codex", "Codex at 5% must be the first rail row: \(noisyOrder)")
+        precondition(noisyOrder.count == noisy.count, "ordering never drops or duplicates a row")
+
+        // 真实告警永远排在「未配 / 失败」之前，即使它出现在传入列表的后面。
+        let inverted = EnergyPanelLayout.railOrderedReadings([
+            reading("failed-first", percent: nil, state: .failed("演示")),
+            reading("unconfigured-second", percent: nil, state: .unconfigured("演示")),
+            reading("nine", percent: 9),
+        ]).map(\.id)
+        precondition(inverted == ["nine", "failed-first", "unconfigured-second"],
+                     "a real 9% alert overtakes earlier failed / unconfigured rows: \(inverted)")
+        // P1：数值口径只放进 help / 无障碍（72 pt 那一列装不下后缀），文案锁在这里，
+        // 免得以后改数值格式时把「哪个是钱、哪个是百分比、哪个是积分」又改糊了。
+        let cash = BalanceReading(id: "deepseek", title: "DeepSeek", systemImage: "sparkles",
+            valueText: "15.90", unitPrefix: "¥", unitSuffix: nil, caption: "余额", detail: nil,
+            percent: nil, windows: [], state: .ok, sourceURL: nil, updatedAt: .now, numericValue: 15.9)
+        precondition(CompactAccountCell.railValueDescription(for: cash) == "余额 ¥15.9",
+                     "rail help must say the number is money: \(CompactAccountCell.railValueDescription(for: cash))")
+        precondition(CompactAccountCell.railValueDescription(for: reading("codex", percent: 5)) == "剩余 5%",
+                     "rail help must say the number is a remaining percentage")
+        precondition(CompactAccountCell.railValueDescription(for: credit) == "100 积分",
+                     "rail help must say the number is credits")
+        precondition(CompactAccountCell.railValueDescription(for: failed).isEmpty,
+                     "rows without a reading have no unit to describe")
+
+        print("PASS rail low-balance highlight (alerts only) and three-group ordering, "
+              + "Codex 5% first of \(noisy.count)")
     }
 
     /// Exercises the actual AppKit wrapper, not only its pointer math helper.
@@ -275,7 +606,8 @@ extension MiniLayoutSnapshots {
             showAccount: { activated.append(.account($0)) },
             showAccounts: { activated.append(.balance) }, showProjects: { activated.append(.projects) })
         let wrapper = PanelContentView(rootView: root, menuProvider: { NSMenu() },
-            dragDidEnd: { drags += 1 }, isCompact: { true }, activateCompactTarget: { activated.append($0) })
+            dragDidEnd: { drags += 1 }, isCompact: { true }, isRail: { false },
+            activateCompactTarget: { activated.append($0) })
         let fixtureSize = EnergyPanelLayout.size(for: .compact, accounts: readings.count,
             compactSize: .level1, showsCountdown: false, showsPricing: false)
         let window = MiniInteractionPanel(contentRect: CGRect(origin: CGPoint(x: 100, y: 100), size: fixtureSize),

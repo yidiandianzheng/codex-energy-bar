@@ -25,6 +25,10 @@ swiftc "${SWIFT_ARGS[@]}" \
     "$ROOT_DIR/Sources/CodexPetEnergy/TokenFormatting.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/QuotaLimitReading.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/AccountVisibility.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/UsageHistory.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/QuotaForecast.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/QuotaSemantics.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/UsageInsightsModels.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/UsageAdvisor.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/DeepSeekBalanceClient.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/GeminiBalanceClient.swift" \

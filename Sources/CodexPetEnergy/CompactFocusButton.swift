@@ -59,17 +59,15 @@ struct CompactFocusButton: View {
         case .compact:
             HStack(spacing: 5) {
                 icon
-                Text(shortTitle)
-                    .font(EnergyTypography.Mini.label)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                // 窄形态先保时间，短标签放不下就让位：时间才是这一项的信息本体。
                 Text(state.remainingText(now: now, settings: settings))
                     .font(EnergyTypography.Mini.signal)
                     .foregroundStyle(.primary)
                     .monospacedDigit()
                     .lineLimit(1)
-                    .truncationMode(.tail)
+                    .layoutPriority(1)
+                // 窄形态不再放文字标签：图标已表达语义，硬塞会截成「…」，
+                // 完整文案在 full 形态和 tooltip 里。
                 Spacer(minLength: 0)
             }
         case .icon:

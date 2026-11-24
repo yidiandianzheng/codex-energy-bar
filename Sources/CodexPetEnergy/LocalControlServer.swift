@@ -4,10 +4,13 @@ import Foundation
 /// One bounded request per same-user Unix connection. Never accepts network traffic.
 final class LocalControlServer {
     private var descriptor: Int32 = -1
-    private static var directory: String {
-        FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Caches/CodexPetEnergy/control"
+    /// 测试可以指向临时目录，用来验证「应用未运行」分支而不必关掉真实 App。
+    static var directory: String {
+        if let override = ProcessInfo.processInfo.environment["CODEX_PET_ENERGY_CONTROL_DIR"],
+           !override.isEmpty { return override }
+        return FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Caches/CodexPetEnergy/control"
     }
-    private static var path: String { directory + "/app.sock" }
+    static var path: String { directory + "/app.sock" }
 
     @MainActor func start(handler: @escaping @MainActor (EnergyCLIRequest) -> [String: Any]) throws {
         try FileManager.default.createDirectory(atPath: Self.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -39,7 +42,7 @@ final class LocalControlServer {
                 Self.configure(client)
                 defer { close(client) }
                 do {
-                    let request = try JSONDecoder().decode(EnergyCLIRequest.self, from: Self.readLine(client)).validated()
+                    let request = try JSONDecoder().decode(EnergyCLIRequest.self, from: Self.readLine(client, limit: 65_536)).validated()
                     let result = DispatchQueue.main.sync { MainActor.assumeIsolated { handler(request) } }
                     try Self.writeLine(client, data: JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]))
                 } catch {
@@ -100,16 +103,16 @@ final class LocalControlServer {
         }
     }
 
-    private static func readLine(_ fd: Int32) throws -> Data {
+    private static func readLine(_ fd: Int32, limit: Int = 8_388_608) throws -> Data {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
-        while data.count < 65536 {
+        while data.count < limit {
             let count = read(fd, &buffer, buffer.count)
             guard count > 0 else { throw CLIError.message("CLI 响应超时或连接关闭") }
             data.append(contentsOf: buffer.prefix(count))
             if let newline = data.firstIndex(of: 10) { return data.prefix(upTo: newline) }
         }
-        throw CLIError.message("CLI 请求过大")
+        throw CLIError.message("CLI 响应超过 \(limit) 字节上限")
     }
 
     private static func writeLine(_ fd: Int32, data: Data) throws {
