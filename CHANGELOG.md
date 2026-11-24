@@ -33,7 +33,7 @@
 - `Resources/Info.plist` → `1.5.21` / `110`；`CHANGELOG.md` 本条。
 - **已安装（2026-11-24 21:56）**：先把 1.5.20 / 109 整包备份到 `qa/install-backup-2026-11-24-v1.5.20/`，组装 `qa/release-1.5.21/算力环.app`（二进制 sha256 `6c0bf020…`，`CFBundleBuildDate 2026-11-24`），退出 PID 881 后 `ditto` 覆盖 `~/Applications/算力环.app`，`codesign --verify --deep --strict` 通过、安装版与组装版哈希一致，`open` 后 `--cli status` 读回 `1.5.21 / 110 / 2026-11-24`，自动隐藏仍生效（7 个账户 hidden）。
 - 安装后竖条又被 `visibleFrame` 钳到右上角（`x 2324→2277`、上边缘 `532→602`），已按上次口径把 `energy-rail-top-y` 与 `energy-rail-x` 写回原值并重启，`--cli status` 确认回到 `x 2324 / y_top 532`。这是既有的位置钳制行为，与本次右键改动无关。
-- 本轮代码在 `.build-rctest` 构建；**未 commit、未 push、未打 tag**。日志在 `qa/right-click-2026-11-24/logs/`（`baseline-grid18.txt` 改动前含 `--focus-trace`、`after-grid18.txt` 改动后、`after-grid40.txt`、`after-negative-control-news.txt`、`panel-menu-trigger-before-fix.txt`、`panel-menu-trigger-after-fix.txt`、`self-test.txt`、`test-mini-interaction.txt`、`check-ui-style.txt`）。
+- 本轮代码在 `.build-rctest` 构建；2026-11-24 已提交为 `01c0e65` 并推送到 `origin/main`（未打 tag）。日志在 `qa/right-click-2026-11-24/logs/`。`qa/` 与各类 `.build-*` 按 `.gitignore` 不入库，所以截图、安装备份与测试日志只在本机。日志明细：`baseline-grid18.txt` 改动前含 `--focus-trace`、`after-grid18.txt` 改动后、`after-grid40.txt`、`after-negative-control-news.txt`、`panel-menu-trigger-before-fix.txt`、`panel-menu-trigger-after-fix.txt`、`self-test.txt`、`test-mini-interaction.txt`、`check-ui-style.txt`。
 
 ## 已本机安装（2026-11-23）· 竖条只把真实低余额置顶，自动隐藏策略与磁盘偏好强制一致（v1.5.20 · 第 109 版）
 
