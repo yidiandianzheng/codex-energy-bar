@@ -28,7 +28,7 @@ enum QuotaSemantics {
             guard let amount = reading.numericValue, amount.isFinite, amount >= 0 else { return .unavailable }
             return .cashBalance
         }
-        if creditsIDs.contains(reading.id) { return .credits }
+        if reading.isCreditBalance { return .credits }
         if schedulableWindows(of: reading).isEmpty == false { return .percentWindow }
         // 未登记的账户：有百分比窗口按窗口，否则只能算不可比，绝不默认成 0% 已用。
         if reading.numericValue != nil, reading.currency.map({ $0 != "percent" }) == true,
@@ -140,5 +140,21 @@ enum QuotaSemantics {
         let prefix = estimate.currency == "CNY" ? "¥" : estimate.currency + " "
         let amount = amountText ?? String(format: "%.2f", estimate.amount)
         return "余额 \(prefix)\(amount)" + balanceBurnSuffix(estimate)
+    }
+}
+
+extension BalanceReading {
+    /// 已登记的平台按账户类型判断。新平台使用明确的积分单位，避免把现金或百分比当作积分。
+    var isCreditBalance: Bool {
+        if QuotaSemantics.cashBalanceIDs.contains(id) { return false }
+        if QuotaSemantics.creditsIDs.contains(id) { return true }
+        let creditUnits = ["credits", "points", "积分"]
+        if let currency, !currency.isEmpty { return creditUnits.contains(currency.lowercased()) }
+        guard unitPrefix?.isEmpty != false, let unitSuffix else { return false }
+        return creditUnits.contains(unitSuffix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    var hasLowCredits: Bool {
+        isCreditBalance && isFresh() && CreditAlert.isLow(numericValue)
     }
 }

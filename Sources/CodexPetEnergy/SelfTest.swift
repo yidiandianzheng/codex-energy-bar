@@ -84,7 +84,7 @@ enum SelfTest {
         let countOnly = try? JSONDecoder().decode(RateLimitResetCreditsSummary.self, from: Data(countOnlyJSON.utf8))
         check(countOnly?.credits == nil && countOnly?.availableCount == 1, "count-only credits must not invent expiry details", into: &failures)
         let noExpiry = RateLimitResetCredit(id: "no-expiry", resetType: "codexRateLimits", status: "available", grantedAt: 0, expiresAt: nil, title: nil, description: nil)
-        check(noExpiry.expirationText() == "无到期时间", "null expiration means no expiry", into: &failures)
+        check(noExpiry.expirationText() == "到期时间未注明", "missing expiry must not invent an expiration date", into: &failures)
 
         // Extra balance sources: parsers, store state and placeholder ordering.
         check(BalanceFormatting.money("12.3") == "12.30", "money formatting keeps cents", into: &failures)
@@ -93,7 +93,8 @@ enum SelfTest {
         check(DeepSeekBalanceParser.reading(from: Data(deepSeekFixture.utf8)).valueText == "6.06",
               "deepseek balance parsing", into: &failures)
         let workBuddyFixture = #"{"code":0,"data":{"TotalCredits":"195.12000212","SubscriptionPackageName":"体验版","Packages":[{"CycleTotalCapacity":"500","CycleUsedCapacity":"304.88"}]}}"#
-        check(WorkBuddyBalanceParser.reading(from: Data(workBuddyFixture.utf8)).valueText == "195.12",
+        let workBuddyReading = WorkBuddyBalanceParser.reading(from: Data(workBuddyFixture.utf8))
+        check(workBuddyReading.valueText == "195.12" && workBuddyReading.hasLowCredits,
               "workbuddy credit parsing", into: &failures)
         let doubaoFixture = #"{"code":0,"data":{"window_limit_section":{"window_limit_groups":[{"window_limits":[{"end_time":1792819135023,"used_percent":29,"window_type":2}]}]}}}"#
         check(DoubaoQuotaParser.reading(from: Data(doubaoFixture.utf8)).valueText == "71",
@@ -360,8 +361,8 @@ enum SelfTest {
         let ordered = EnergyPanelLayout.railOrderedReadings(noisy).map(\.id)
         check(ordered.first == "codex",
               "the real 5% alert is the first rail row, not the eighth: \(ordered)", into: &failures)
-        check(ordered == ["codex", "deepseek", "doubao", "workbuddy", "workbuddyintl",
-                          "dumate", "qwenwork", "zcode", "healthy"],
+        check(ordered == ["codex", "deepseek", "workbuddy", "workbuddyintl",
+                          "dumate", "qwenwork", "zcode", "healthy", "doubao"],
               "alerts lead, failed / unconfigured keep a fixed group, readable rows follow: \(ordered)", into: &failures)
         check(noisy.map(\.id).count == ordered.count && Set(noisy.map(\.id)) == Set(ordered),
               "ordering never drops or duplicates a row", into: &failures)

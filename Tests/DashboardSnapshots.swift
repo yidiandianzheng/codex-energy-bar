@@ -51,6 +51,22 @@ import SwiftUI
                     }
                 }
                 store.finishBalanceRefresh()
+                let videoStale = VideoComputeState.stale("演示：刷新失败，保留上次读数")
+                let videoState: VideoComputeState = scenario == "errors" ? .failed("演示：服务暂不可用")
+                    : (scenario == "stale" ? videoStale : .ok)
+                let expiry = now.addingTimeInterval(3600)
+                let coins = scenario == "long-values" ? 123_456_789.1 : 10_093.4
+                store.applyVideoCompute(VideoComputeSnapshot(generatedAt: now, lastAttemptAt: now, platforms: [
+                    VideoPlatformReading(id: VideoPlatformReading.libtvID, title: VideoPlatformReading.libtvTitle,
+                                         kind: .libtv, state: videoState, plan: "演示会员长套餐名称",
+                                         balance: VideoBalance(points: 35_336, expiresAt: expiry, nextUpdateAt: expiry)),
+                    VideoPlatformReading(id: VideoPlatformReading.xiaoyunqueID, title: VideoPlatformReading.xiaoyunqueTitle,
+                                         kind: .xiaoyunque, state: videoState,
+                                         balance: VideoBalance(points: 6_330, nextUpdateAt: expiry, updateIsEstimated: true)),
+                    VideoPlatformReading(id: VideoPlatformReading.xinpianchangID, title: VideoPlatformReading.xinpianchangTitle,
+                                         kind: .xinpianchang, state: videoState, plan: "演示创作空间",
+                                         balance: VideoBalance(points: coins))
+                ]))
                 store.applyProjects(ProjectUsageDaySummary(projects: [ProjectUsageReading(directory: "/demo/project", projectName: "演示项目 · 长名称与大数值", totals: ProjectUsageTotals(inputTokens: 1234567890, outputTokens: 654321, reasoningTokens: 12000, cachedInputTokens: 400000, turnCount: 48, maximumTurnTokens: 100000), lastActivity: now)], sessionSwitchCount: 0))
                 let iso = ISO8601DateFormatter()
                 let radarJSON = """
@@ -108,7 +124,15 @@ import SwiftUI
                     processEnergy: SystemProcessEnergyMetrics(totalWatts: systemBroken ? nil : 5.8, readableProcessCount: systemBroken ? 0 : 412),
                     applications: systemBroken ? [] : demoApplications,
                     note: systemBroken ? SystemMetricsLogic.partialNote(missingCount: 4) : nil))
-                for mode in CommandLine.arguments.contains("--projects-only") ? [EnergyPanelMode.projects] : [EnergyPanelMode.balance, .quota, .projects, .trends, .system, .radar, .pricing, .leaderboard, .news] {
+                let modes: [EnergyPanelMode]
+                if CommandLine.arguments.contains("--projects-only") {
+                    modes = [.projects]
+                } else if CommandLine.arguments.contains("--overview-only") {
+                    modes = [.balance]
+                } else {
+                    modes = [.balance, .quota, .projects, .trends, .system, .radar, .pricing, .leaderboard, .news]
+                }
+                for mode in modes {
                     for account in mode == .quota ? ["codex", "deepseek", "gemini", "doubao", "workbuddy", "workbuddyintl", "dumate", "qwenwork", "qoder", "trae"] : ["codex"] {
                         store.setMode(mode); store.selectAccount(account)
                         let root = VStack(spacing: 0) {

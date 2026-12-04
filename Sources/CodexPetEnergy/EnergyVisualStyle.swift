@@ -17,9 +17,7 @@ enum EnergyVisualStyle {
     static let computeAccent = Color.primary
     static let modelAccent = computeAccent
     static let warningAccent = Color.primary
-    /// 竖条低余额专用告警色：单色主题下 `warningAccent` 等于 `primary`，
-    /// 无法让 <30% 的读数显眼，所以竖条单独用系统红。只作用于竖条，
-    /// 横条和展开页的既有告警色保持原样。
+    /// 竖条低额度和各视图剩余积分告警共用的系统红色。
     static let railLowBalanceAccent = Color(nsColor: .systemRed)
     static let panelBackground = Color(nsColor: .windowBackgroundColor)
     static let cardFill = Color(nsColor: .controlBackgroundColor).opacity(0.82)

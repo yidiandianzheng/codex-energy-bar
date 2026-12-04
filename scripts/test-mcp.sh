@@ -65,8 +65,7 @@ LIVE_OUT=""
 if [[ -S "$APP_SOCK" ]] && [[ "$(env -u CODEX_PET_ENERGY_CONTROL_DIR "$BIN" --cli advise 2>/dev/null || true)" == *'"ok":true'* ]]; then
     LIVE_OUT="$WORK/live.jsonl"
     "$BIN" --mcp < "$REQUESTS" > "$LIVE_OUT" 2>> "$ERR"
-    print -r -- "mcp: —— 在线 transcript 中的 get_advice 响应 ——"
-    print -r -- "$(sed -n '5p' "$LIVE_OUT" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), ensure_ascii=False)[:4000])')"
+    print -r -- "mcp: 已捕获在线响应，正在校验字段"
 else
     print -r -- "mcp: SKIP 运行中的算力环不支持 advise，在线工具结果未验证"
 fi
@@ -175,14 +174,14 @@ if live_path:
     video_payload = json.loads(video_text)
     check(video_payload.get("readOnly") is True and video_payload.get("schemaVersion") == 2,
           "在线视频算力带只读标记与 schemaVersion 2")
-    check([p.get("id") for p in video_payload.get("platforms", [])] == ["libtv", "xiaoyunque"],
-          "在线视频算力固定 LibTV、小云雀两个平台")
+    check([p.get("id") for p in video_payload.get("platforms", [])] == ["libtv", "xiaoyunque", "xinpianchang"],
+          "在线视频算力按 LibTV、小云雀、新片场顺序输出")
     check(all("localBalance" not in p and "running" not in p for p in video_payload.get("platforms", [])),
           "视频算力结果不带已删除平台的 localBalance / running 字段")
     check(all(p.get("balance") is None or p["balance"].get("points") is None
               for p in video_payload.get("platforms", [])
               if p.get("state") in ("loading", "unconfigured", "failed")),
-          "小云雀未登录或失败时不伪造积分数值")
+          "平台未登录或失败时保留未知余额")
     check(video.get("structuredContent") == video_payload, "视频算力 structuredContent 与正文 JSON 一致")
     video_lowered = video_text.lower()
     for mark in ("authorization", "cookie", "api_key", "accesstoken", "usertoken", "nickname",

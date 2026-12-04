@@ -14,7 +14,7 @@ import Foundation
 /// Codex 是本应用的主账户，固定排第一：即使其他账户打开次数更多，也不会把它
 /// 挤下去；置顶与自动排名只决定其余账户的顺序。
 ///
-/// 只有 Mini 条（compactBalanceReadings）按此排序；余额详情页保持全量原序。
+/// Mini 自动排序将豆包放最后。用户显式置顶时沿用原有置顶顺序。
 struct AccountRankingEngine {
     var frequencyWeight: Double
     var capabilityWeight: Double
@@ -39,8 +39,8 @@ struct AccountRankingEngine {
     /// 对给定的账户 id 列表排序。`ids` 的原始顺序作为稳定排序的兜底。
     /// Codex 固定首位，其余账户再按「置顶 → 综合分」排序。
     func orderedIDs(_ ids: [String], now: Date = .now) -> [String] {
-        let others = ids.filter { $0 != "codex" }
-        guard !others.isEmpty else { return ids }
+        let deferred = ids.filter { $0 == "doubao" && !pinnedIDs.contains($0) }
+        let others = ids.filter { $0 != "codex" && !deferred.contains($0) }
 
         let rawScores = others.map { tracker.decayedScore(id: $0, now: now) }
         let maxRaw = rawScores.max() ?? 0
@@ -70,7 +70,7 @@ struct AccountRankingEngine {
             return lhs.original < rhs.original
         }.map(\.id)
 
-        return ids.contains("codex") ? ["codex"] + sorted : sorted
+        return (ids.contains("codex") ? ["codex"] : []) + sorted + deferred
     }
 }
 

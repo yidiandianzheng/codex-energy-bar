@@ -27,6 +27,7 @@ swiftc "${SWIFT_ARGS[@]}" \
     "$ROOT_DIR/Sources/CodexPetEnergy/AccountVisibility.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/UsageHistory.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/QuotaForecast.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/CreditAlert.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/QuotaSemantics.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/UsageInsightsModels.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/UsageAdvisor.swift" \

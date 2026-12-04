@@ -8,6 +8,12 @@ struct EnergyDashboardView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var orderedAccounts: [BalanceReading] {
+        let readings = store.allBalanceReadings
+        return readings.filter { $0.id != BalanceProvider.doubao.id }
+            + readings.filter { $0.id == BalanceProvider.doubao.id }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             DashboardHeader(
@@ -30,14 +36,16 @@ struct EnergyDashboardView: View {
             ZStack {
                 if store.mode == .balance {
                     AccountOverviewPanel(
-                        readings: store.allBalanceReadings,
+                        readings: orderedAccounts,
                         advice: store.balanceAdvice,
                         todayUsage: store.todayUsage,
                         lastUpdated: store.lastBalanceUpdate,
                         refreshError: store.balanceRefreshError,
                         isLoading: store.isRefreshingBalances,
                         videoCompute: store.videoCompute,
-                        isVideoLoading: store.isRefreshingVideoCompute,
+                        refreshingVideoPlatforms: store.refreshingVideoPlatforms,
+                        retryVideoPlatform: store.retryVideoPlatform,
+                        openVideoBudget: { VideoBudgetWindow.shared.show(store: store) },
                         select: { id in
                             store.selectAccount(id)
                             store.setMode(.quota)
@@ -46,7 +54,7 @@ struct EnergyDashboardView: View {
                     .transition(pageTransition)
                 } else if store.mode == .quota {
                     AccountDetailPanel(
-                        readings: store.allBalanceReadings,
+                        readings: orderedAccounts,
                         advice: store.balanceAdvice,
                         todayUsage: store.todayUsage,
                         quotaLimits: store.quotaLimits,

@@ -31,6 +31,7 @@ import Foundation
                "rising usage should predict exhaustion before reset")
         expect(snapshot.dayCount == 1, "daily archive should contain today")
         expect(snapshot.todayTokens == 1200, "archive should store the cumulative local token total")
+        controller.flushPendingWrites()
         expect(UsageHistoryStore.load(directory: directory).days.count == 1,
                "archive must survive on disk")
         expect(UsageHistoryExport.csvText(snapshot.archive).contains("0"),
@@ -46,6 +47,7 @@ import Foundation
                                            projectTotals: totals, now: base.addingTimeInterval(1_501))
         expect(afterRestart.forecasts[key]?.isBeforeReset == true,
                "prediction should continue after an app restart")
+        restored.flushPendingWrites()
 
         // 失败读数不进样本，也不产生预测或调度依据。
         let failed = UsageInsightsController(persists: false, directory: directory)

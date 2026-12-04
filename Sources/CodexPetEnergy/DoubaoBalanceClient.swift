@@ -26,6 +26,12 @@ enum DoubaoQuotaParser {
         }
         let payload = (object["data"] as? [String: Any]) ?? object
         guard let windows = parseWindows(payload), !windows.isEmpty else {
+            // 免费体验 / 订阅已过期的账号不会返回任何窗口；这是账号状态，
+            // 不是接口坏了，别让用户以为应用版本失配。
+            if hasActiveSubscription(payload) == false {
+                let plan = planName(from: payload) ?? "免费体验"
+                return BalanceProvider.doubao.unconfigured("当前豆包账号是\(plan)，没有可读取的订阅额度")
+            }
             return BalanceProvider.doubao.failed("接口未返回额度窗口（可能版本已变化）")
         }
         // The rolling "当前时段" window is what limits usage right now; the
@@ -176,6 +182,15 @@ enum DoubaoQuotaParser {
               let display = subscription["display"] as? [String: Any],
               let name = display["short_name"] as? String, !name.isEmpty else { return nil }
         return name
+    }
+
+    /// `member_info.hasActiveSubscription` 明确为 false 时表示账号没有生效中的订阅；
+    /// 字段缺失返回 nil，避免把未知状态误判成免费账号。
+    private static func hasActiveSubscription(_ payload: [String: Any]) -> Bool? {
+        guard let info = payload["member_info"] as? [String: Any] else { return nil }
+        if let active = info["hasActiveSubscription"] as? Bool { return active }
+        if let active = info["has_active_subscription"] as? Bool { return active }
+        return nil
     }
 
     private static func resetDate(from limit: [String: Any]) -> Date? {

@@ -155,7 +155,14 @@ enum UsageHistoryStore {
     /// 避免每 30 秒轮询一次就把当日 Token 翻倍。跨天只新增新键，绝不整本清零。
     static func capture(_ observations: [UsageHistoryObservation], now: Date = Date(),
                         directory: URL = defaultDirectory()) -> UsageHistoryArchive {
-        var archive = load(directory: directory)
+        let archive = updating(load(directory: directory), observations: observations, now: now)
+        save(archive, directory: directory)
+        return archive
+    }
+
+    static func updating(_ previous: UsageHistoryArchive, observations: [UsageHistoryObservation],
+                         now: Date) -> UsageHistoryArchive {
+        var archive = previous
         let key = dayKey(now)
         var day = archive.days[key] ?? UsageHistoryDay(date: key, observations: [:])
         for observation in observations {
@@ -169,7 +176,6 @@ enum UsageHistoryStore {
         archive.schemaVersion = schemaVersion
         archive.updatedAt = now
         prune(&archive, now: now)
-        save(archive, directory: directory)
         return archive
     }
 

@@ -110,8 +110,10 @@ enum EnergyPanelLayout {
     static let railVideoValueWidth: CGFloat = 92
 
     /// 视频区高度：有平台行才有标题行，0 行就完全不占位（旧公式因此保持不变）。
-    static func railVideoHeight(_ videoRows: Int) -> CGFloat {
-        videoRows > 0 ? railVideoHeaderHeight + railVideoRowHeight * CGFloat(videoRows) : 0
+    static let railDateHeight: CGFloat = 16
+
+    static func railVideoHeight(_ videoRows: Int, dateRows: Int = 0) -> CGFloat {
+        videoRows > 0 ? railVideoHeaderHeight + railVideoRowHeight * CGFloat(videoRows) + railDateHeight * CGFloat(dateRows) : 0
     }
 
     /// 9 (拖拽条) + 26 × 行数 + 视频区 (16 + 26 × 平台行) + 20 (优惠行) + 20 (状态行)。
@@ -122,6 +124,49 @@ enum EnergyPanelLayout {
 
     static func railSize(rows: Int, videoRows: Int = 0) -> CGSize {
         CGSize(width: railWidth, height: railHeight(rows: rows, videoRows: videoRows))
+    }
+
+    static let railResetCreditHeight: CGFloat = 20
+
+    static let railAPIBenefitHeight: CGFloat = 32
+
+    struct RailContent {
+        let readings: [BalanceReading]
+        let codexResetRows: Int
+        let resetCreditViewportRows: Int
+        var showsResetCredit: Bool { resetCreditViewportRows > 0 }
+        let showsAPIBenefit: Bool
+        let size: CGSize
+    }
+
+    static func railContent(readings: [BalanceReading], videoRows: Int, screenHeight: CGFloat, resetCreditCount: Int = 1, codexDateCount: Int = 0, videoDateCount: Int = 0) -> RailContent {
+        let ordered = railOrderedReadings(readings)
+        let videoDatesHeight = CGFloat(videoDateCount) * railDateHeight
+        let capacity = railRowCapacity(screenHeight: screenHeight - videoDatesHeight, videoRows: videoRows)
+        let budget = screenHeight - videoDatesHeight - railHeight(rows: 0, videoRows: videoRows)
+        let codexIndex = ordered.firstIndex { $0.id == BalanceReading.codexID }
+        var detailHeight: CGFloat = 0
+        var dateRows = 0
+        var showsReset = false
+        var showsAPI = false
+        if let codexIndex {
+            let available = budget - CGFloat(codexIndex + 1) * railRowHeight
+            dateRows = min(codexDateCount, max(0, Int(floor((available - railResetCreditHeight) / railDateHeight))))
+            let availableBelowCodex = available - CGFloat(dateRows) * railDateHeight
+            showsReset = availableBelowCodex >= railResetCreditHeight
+            showsAPI = availableBelowCodex >= railResetCreditHeight + railAPIBenefitHeight
+            detailHeight = CGFloat(dateRows) * railDateHeight + (showsReset ? railResetCreditHeight : 0) + (showsAPI ? railAPIBenefitHeight : 0)
+        }
+        let visibleCount = detailHeight > 0 ? Int(floor((budget - detailHeight) / railRowHeight)) : capacity
+        let visible = Array(ordered.prefix(visibleCount))
+        var size = railSize(rows: visible.count, videoRows: videoRows)
+        // 先保留原有账户、API 和视频区域，再用可用屏高展开更多卡。其余卡片在本区滚动。
+        size.height += detailHeight + videoDatesHeight
+        let extraCapacity = max(0, Int(floor((screenHeight - size.height) / railResetCreditHeight)))
+        let extraRows = showsReset ? min(max(1, resetCreditCount) - 1, extraCapacity) : 0
+        size.height += CGFloat(extraRows) * railResetCreditHeight
+        return RailContent(readings: visible, codexResetRows: dateRows, resetCreditViewportRows: (showsReset ? 1 : 0) + extraRows,
+                           showsAPIBenefit: showsAPI, size: size)
     }
 
     /// 按可用屏高截断行数，至少保留一行，避免把 12 写死。
@@ -144,15 +189,9 @@ enum EnergyPanelLayout {
     /// 低于该百分比的账户在竖条里标红并置顶；30 本身不算。
     static let railLowPercentThreshold = 30
 
-    /// 竖条**真实低余额告警**判定：只有「有百分比读数且低于 30」才算。
-    ///
-    /// 读取失败 / 未配置 / 加载中都不是低余额 —— 它们是「还没有结论」。1.5.19
-    /// 把它们一起算成告警，于是这些账户既被染成告警红、又被置顶排序，用户真正
-    /// 要看的「Codex 5%」被挤到第 8 行。告警色和置顶优先级只留给真正的低读数，
-    /// 失败 / 未配置改走 `railShowsProblemState` 的中性分组（次要色、不抢首位）。
-    ///
-    /// 积分类账户（没有百分比）不参与，加载中也不参与 —— 它还没得出结论。
+    /// 积分看有效的绝对余额，百分比账户沿用原来的 30% 提醒线。
     static func railEmphasizesLowBalance(_ reading: BalanceReading) -> Bool {
+        if reading.isCreditBalance { return reading.hasLowCredits }
         switch reading.state {
         case .ok, .stale:
             return reading.percent.map { $0 < railLowPercentThreshold } ?? false
@@ -170,30 +209,20 @@ enum EnergyPanelLayout {
         }
     }
 
-    /// 竖条展示顺序，三段固定分组：
-    ///
-    /// 1. 真实低余额（`railEmphasizesLowBalance`），按百分比升序 —— 真正的告警永远在最上面；
-    /// 2. 失败 / 未配置，保持传入顺序 —— 需要处理，但绝不把真实告警挤下去；
-    /// 3. 其余（正常读数、积分类、加载中），保持传入顺序。
-    ///
-    /// 纯函数，不改动 `EnergyStore` 的排序。
+    /// 百分比告警、积分告警、问题状态、其余账户。只在同一告警单位内比较余量。
     static func railOrderedReadings(_ readings: [BalanceReading]) -> [BalanceReading] {
-        let indexed = readings.enumerated().map { (offset: $0.offset, reading: $0.element) }
-        let alerts = indexed
-            .filter { railEmphasizesLowBalance($0.reading) }
-            .sorted { lhs, rhs in
-                let left = lhs.reading.percent ?? 0
-                let right = rhs.reading.percent ?? 0
-                // sorted 不保证稳定；同一百分比时按原顺序，置顶账户之间的相对次序才可预期。
-                return left == right ? lhs.offset < rhs.offset : left < right
+        func order(_ reading: BalanceReading, index: Int) -> (Int, Double, Int) {
+            if reading.id == BalanceProvider.doubao.id { return (4, 0, index) }
+            if railEmphasizesLowBalance(reading) {
+                if reading.isCreditBalance, let amount = reading.numericValue { return (1, amount, index) }
+                if let percent = reading.percent { return (0, Double(percent), index) }
             }
-        let problems = indexed.filter {
-            !railEmphasizesLowBalance($0.reading) && railShowsProblemState($0.reading)
+            return (railShowsProblemState(reading) ? 2 : 3, 0, index)
         }
-        let rest = indexed.filter {
-            !railEmphasizesLowBalance($0.reading) && !railShowsProblemState($0.reading)
-        }
-        return (alerts + problems + rest).map { $0.reading }
+        return readings.enumerated()
+            .map { (key: order($0.element, index: $0.offset), reading: $0.element) }
+            .sorted { $0.key < $1.key }
+            .map(\.reading)
     }
 
     /// The account grid wraps its rows in 2pt vertical padding top and bottom;

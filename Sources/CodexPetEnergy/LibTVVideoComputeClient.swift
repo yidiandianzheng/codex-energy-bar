@@ -32,6 +32,7 @@ enum LibTVParsing {
         var rechargeUsablePower: Double?
         var freeUsablePower: Double?
         var totalPower: Double?
+        var membershipEndDay: String? = nil
         var usedPower: Double?
     }
 
@@ -43,7 +44,7 @@ enum LibTVParsing {
         var packageName: String?
     }
 
-    /// GET /api/www/member/account。endTime 是会员到期，不是积分到期，这里不采用。
+    /// GET /api/www/member/account。endTime 是会员到期日，与会员积分的到期时刻分别保留。
     static func account(from data: Data) -> Account? {
         guard let root = jsonObject(data), intValue(root["code"]) == 0,
               let payload = root["data"] as? [String: Any] else { return nil }
@@ -52,7 +53,18 @@ enum LibTVParsing {
                        rechargeUsablePower: doubleValue(attr["rechargeUsablePower"]),
                        freeUsablePower: doubleValue(attr["freeUsablePower"]),
                        totalPower: doubleValue(attr["totalPower"]),
+                       membershipEndDay: membershipDay(payload["endTime"]),
                        usedPower: doubleValue(attr["usedPower"]))
+    }
+
+    private static func membershipDay(_ value: Any?) -> String? {
+        guard let text = stringValue(value), text.count == 10 else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let date = formatter.date(from: text), formatter.string(from: date) == text else { return nil }
+        return text
     }
 
     /// GET /api/www/member/memberPower/list。
@@ -128,6 +140,7 @@ struct LibTVQuoteOutcome: Equatable {
     var sampleCost: Double? = nil
     var pointsPerSecond: Double? = nil
     var failure: String? = nil
+    var quotedAt: Date? = nil
 }
 
 final class LibTVVideoComputeClient {
@@ -174,6 +187,7 @@ final class LibTVVideoComputeClient {
             )
         }
 
+        let quoteDeadline = ProcessInfo.processInfo.systemUptime + 65
         var failures: [String] = []
         var account: LibTVParsing.Account?
         switch request(endpoints.account, token: token) {
@@ -193,33 +207,44 @@ final class LibTVVideoComputeClient {
             failures.append(failure.message)
         }
 
-        var outcomes: [LibTVQuoteOutcome] = []
-        for definition in VideoQuoteCatalog.libtv {
-            guard let body = quoteBody(definition) else {
-                outcomes.append(Self.failedOutcome(definition))
-                continue
-            }
-            switch request(endpoints.calculator, method: "POST", token: token, body: body) {
-            case .success(let data):
-                let cost = LibTVParsing.sampleCost(from: data)
-                let rate = LibTVParsing.pointsPerSecond(from: data,
-                                                        sampleDurationSeconds: VideoQuoteCatalog.sampleDurationSeconds)
-                if let cost, let rate {
-                    outcomes.append(LibTVQuoteOutcome(definition: definition,
-                                                      sampleDurationSeconds: VideoQuoteCatalog.sampleDurationSeconds,
-                                                      sampleCost: cost,
-                                                      pointsPerSecond: rate))
-                } else {
-                    // 单个报价失败不影响其它项，也不让整个平台失败。
-                    outcomes.append(Self.failedOutcome(definition))
-                }
-            case .failure:
-                outcomes.append(Self.failedOutcome(definition))
+        let catalog = VideoQuoteCatalog.libtv
+        let results = QuoteResults()
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 3
+        for definition in catalog {
+            queue.addOperation { [self] in
+                let remaining = quoteDeadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 2, let body = quoteBody(definition) else { return }
+                let reply = request(endpoints.calculator, method: "POST", token: token, body: body,
+                                    requestTimeout: min(timeout, remaining - 2))
+                guard case .success(let data) = reply, let cost = LibTVParsing.sampleCost(from: data) else { return }
+                let seconds = VideoQuoteCatalog.sampleDurationSeconds
+                results.store(LibTVQuoteOutcome(definition: definition, sampleDurationSeconds: seconds,
+                                                sampleCost: cost, pointsPerSecond: cost / Double(seconds),
+                                                quotedAt: Date()))
             }
         }
-
+        queue.waitUntilAllOperationsAreFinished()
+        let outcomes = catalog.map { results.value(for: $0.id) ?? Self.failedOutcome($0) }
         return Self.makeReading(account: account, power: power, outcomes: outcomes, now: now,
                                 failure: failures.first)
+    }
+
+    private final class QuoteResults: @unchecked Sendable {
+        private let lock = NSLock()
+        private var outcomes: [String: LibTVQuoteOutcome] = [:]
+
+        func store(_ outcome: LibTVQuoteOutcome) {
+            lock.lock()
+            defer { lock.unlock() }
+            outcomes[outcome.definition.id] = outcome
+        }
+
+        func value(for id: String) -> LibTVQuoteOutcome? {
+            lock.lock()
+            defer { lock.unlock() }
+            return outcomes[id]
+        }
     }
 
     // MARK: - 组合（纯函数，fixture 测试直接调用）
@@ -264,7 +289,8 @@ final class LibTVVideoComputeClient {
         // LibTV 的下次额度更新直接取官方 nextResetTime，不是推断值。
         let balance = VideoBalance(points: points, memberPoints: memberPoints, bonusPoints: bonusPoints,
                                    expiresAt: expiresAt, nextResetAt: nextResetAt,
-                                   nextUpdateAt: nextResetAt, updateIsEstimated: false)
+                                   nextUpdateAt: nextResetAt, updateIsEstimated: false,
+                                   membershipEndDay: account?.membershipEndDay)
         let quotes = outcomes.map { outcome -> VideoModelQuote in
             let minutes = outcome.pointsPerSecond.flatMap { rate -> Double? in
                 guard let points, rate > 0 else { return nil }
@@ -278,7 +304,8 @@ final class LibTVVideoComputeClient {
                                    sampleDurationSeconds: outcome.sampleDurationSeconds,
                                    sampleCost: outcome.sampleCost,
                                    minutesRemaining: minutes,
-                                   failureReason: outcome.failure ?? (outcome.pointsPerSecond == nil ? "试算失败" : nil))
+                                   failureReason: outcome.failure ?? (outcome.pointsPerSecond == nil ? "试算失败" : nil),
+                                   quotedAt: outcome.quotedAt)
         }
 
         guard points != nil else {
@@ -303,7 +330,8 @@ final class LibTVVideoComputeClient {
                                     plan: account?.plan,
                                     balance: balance,
                                     quotes: quotes,
-                                    note: ([VideoComputeText.libtvNote] + notes).joined(separator: " "))
+                                    note: ([VideoComputeText.libtvNote] + notes).joined(separator: " "),
+                                    hasPartialFailure: !(failure ?? "").isEmpty)
     }
 
     static func failedOutcome(_ definition: VideoQuoteDefinition) -> LibTVQuoteOutcome {
@@ -322,11 +350,11 @@ final class LibTVVideoComputeClient {
     // MARK: - 网络
 
     private func quoteBody(_ definition: VideoQuoteDefinition) -> Data? {
-        let params: [String: Any] = ["prompt": "compute-quote",
+        var params: [String: Any] = ["prompt": "compute-quote",
                                      "resolution": definition.resolution,
                                      "duration": VideoQuoteCatalog.sampleDurationSeconds,
-                                     "ratio": "16:9",
-                                     "enableSound": "on"]
+                                     "ratio": "16:9"]
+        if definition.quotesWithSoundControl { params["enableSound"] = "on" }
         // taskType 必须是 video；text2video 会被接口以 10021 拒绝。
         let body: [String: Any] = ["taskType": "video",
                                    "model": definition.modelID,
@@ -339,7 +367,8 @@ final class LibTVVideoComputeClient {
     }
 
     private func request(_ url: URL, method: String = "GET", token: String,
-                         body: Data? = nil) -> Result<Data, RequestFailure> {
+                         body: Data? = nil, requestTimeout: TimeInterval? = nil) -> Result<Data, RequestFailure> {
+        let timeout = requestTimeout ?? self.timeout
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method
         request.setValue(token, forHTTPHeaderField: "token")

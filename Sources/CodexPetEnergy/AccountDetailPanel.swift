@@ -35,6 +35,8 @@ struct AccountDetailPanel: View {
             switcher
             if let selected {
                 detail(selected)
+            } else if selectedAccountID == BalanceReading.codexID {
+                ScrollView { codexDetail }
             } else {
                 PanelEmptyState(
                     title: "正在读取账户",
@@ -116,6 +118,7 @@ struct AccountDetailPanel: View {
                 }
                 QuotaResetCreditsCard(summary: resetCredits)
             }
+            APIBenefitCard()
         }
     }
 
@@ -197,8 +200,7 @@ struct AccountDetailPanel: View {
     private func headlineValue(_ reading: BalanceReading) -> some View {
         // 积分余额是用户核对的主数字；百分比只作为下方进度条的辅助，
         // 避免 100% 把实际余额盖掉。
-        let prefersValue = ["qwenwork", "qoder", "trae"].contains(reading.id)
-        if let percent = reading.percent, !prefersValue {
+        if let percent = reading.percent, !reading.isCreditBalance {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text("\(percent)").font(EnergyTypography.Detail.heroMetric)
                 Text("%").font(EnergyTypography.Detail.unit).foregroundStyle(.secondary)
@@ -213,7 +215,8 @@ struct AccountDetailPanel: View {
                 if let prefix = reading.unitPrefix {
                     Text(prefix).font(EnergyTypography.Detail.unit).foregroundStyle(.secondary)
                 }
-                Text(reading.valueText ?? "—").font(EnergyTypography.Detail.heroMetric)
+                Text(reading.displayValueText ?? "—").font(EnergyTypography.Detail.heroMetric)
+                    .foregroundStyle(reading.hasLowCredits ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                 if let suffix = reading.unitSuffix {

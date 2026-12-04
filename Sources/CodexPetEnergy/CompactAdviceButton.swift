@@ -69,9 +69,16 @@ struct CompactTokenButton: View {
                 Text("今日")
                     .font(EnergyTypography.Mini.caption)
                     .foregroundStyle(.secondary)
-                Text(todayTokens.map(TokenFormatting.compact) ?? (error == nil ? "…" : "—"))
+                    .fixedSize()
+                if error != nil, todayTokens != nil {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(EnergyTypography.Icon.tiny)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                Text(todayTokens.map(TokenFormatting.compact) ?? (error == nil ? "…" : "失败"))
                     .font(EnergyTypography.Mini.signal)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(error == nil ? Color.primary : Color.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(1)
             }
@@ -83,8 +90,16 @@ struct CompactTokenButton: View {
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .background(CompactActionRegion(target: .projects))
-        .help("单击查看今日 Token，按住拖动")
+        .help("\(accessibilityValue)；单击查看详情，按住拖动")
         .accessibilityLabel("查看今日用量")
-        .accessibilityValue(todayTokens.map { "本机项目今日共 \(TokenFormatting.exact($0)) Token" } ?? "正在读取本机项目 Token")
+        .accessibilityValue(accessibilityValue)
+    }
+
+    private var accessibilityValue: String {
+        if let todayTokens {
+            let amount = "本机项目今日共 \(TokenFormatting.exact(todayTokens)) Token"
+            return error == nil ? amount : "读取失败，显示上次统计。\(amount)"
+        }
+        return error == nil ? "正在读取本机项目 Token" : "本机项目今日 Token 读取失败"
     }
 }

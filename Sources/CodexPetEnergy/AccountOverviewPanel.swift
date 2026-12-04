@@ -9,14 +9,17 @@ struct AccountOverviewPanel: View {
     let refreshError: String?
     let isLoading: Bool
     let videoCompute: VideoComputeSnapshot
-    let isVideoLoading: Bool
+    let refreshingVideoPlatforms: Set<VideoPlatformKind>
+    let retryVideoPlatform: (VideoPlatformKind) -> Void
+    let openVideoBudget: () -> Void
     let select: (String) -> Void
     @State private var explainsData = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                VideoComputeCard(snapshot: videoCompute, isLoading: isVideoLoading)
+                VideoComputeCard(snapshot: videoCompute, refreshing: refreshingVideoPlatforms,
+                                 retry: retryVideoPlatform, openBudget: openVideoBudget)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(advice.headline).font(EnergyTypography.Detail.section)
                     Text(advice.detail).font(EnergyTypography.Detail.body).foregroundStyle(.secondary)
@@ -40,7 +43,7 @@ struct AccountOverviewPanel: View {
                     }
                 }
                 DisclosureGroup("数据说明", isExpanded: $explainsData) {
-                    Text("Codex 为本机今日 Token；DeepSeek 为本机今日余额减少；Gemini 为当前 5 小时窗口已用百分比；豆包为本窗口已用百分比；WorkBuddy、千问办公、Qoder CN 与 Trae CN 为本机今日观测值，身份或基线未确认时显示未知。各项独立计量，缺少样本显示 —。旧数据保留上次读数，不参与推荐。视频算力为 LibTV 官方 5 秒样本试算折算与小云雀官方只读积分 / 价目，独立于上述账户，不参与推荐或换号。")
+                    Text("Codex 为本机今日 Token；DeepSeek 为本机今日余额减少；Gemini 为当前 5 小时窗口已用百分比；豆包为本窗口已用百分比；WorkBuddy、千问办公、Qoder CN 与 Trae CN 为本机今日观测值，身份或基线未确认时显示未知。各项独立计量，缺少样本显示 —。旧数据保留上次读数，不参与推荐。视频算力分别取 LibTV 试算、小云雀积分与价目，以及新片场创作币余额，独立于上述账户。")
                         .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary).padding(.top, 5)
                 }.font(EnergyTypography.Detail.caption)
             }.padding(.horizontal, EnergyVisualStyle.panelInset).padding(.bottom, 18)
@@ -55,6 +58,7 @@ struct AccountOverviewPanel: View {
             }.frame(width: 94, alignment: .leading)
             VStack(alignment: .trailing, spacing: 5) {
                 Text(remaining(reading)).font(EnergyTypography.Detail.rowValue)
+                    .foregroundStyle(reading.hasLowCredits ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 if let primary = reading.windows.first(where: \.isPrimary) ?? reading.windows.first {
                     Text(primary.shortTag).font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
@@ -88,7 +92,7 @@ struct AccountOverviewPanel: View {
     }
 
     private func remaining(_ reading: BalanceReading) -> String {
-        guard reading.hasReading, let value = reading.valueText else { return "—" }
+        guard reading.hasReading, let value = reading.displayValueText else { return "—" }
         return [reading.unitPrefix, value, reading.unitSuffix].compactMap { $0 }.joined()
     }
 

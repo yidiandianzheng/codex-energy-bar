@@ -36,7 +36,7 @@ enum MCPServer {
              command: "quota", argumentKey: nil, argumentDescription: nil, enumValues: nil, rawContentField: nil),
         Tool(name: "get_forecast", description: "每个额度窗口的耗尽预测与使用节奏（按窗口真实长度计算）。",
              command: "forecast", argumentKey: nil, argumentDescription: nil, enumValues: nil, rawContentField: nil),
-        Tool(name: "get_video_compute", description: "视频算力：LibTV 积分余额与到期倒计时、按官方试算价折算的 Seedance / Wan 可生成分钟数，以及小云雀官方只读积分、每秒价目与预计更新日期（只读，不含任何账户信息）。",
+        Tool(name: "get_video_compute", description: "只读视频算力：LibTV 积分、到期时间与按价目试算的分钟数，小云雀积分、每秒价目与预计更新日期，新片场 AIGC 创作币余额。",
              command: "video", argumentKey: nil, argumentDescription: nil, enumValues: nil, rawContentField: nil),
         Tool(name: "get_usage_days", description: "最近 N 天的每日用量聚合（token、轮次、成本下界）。",
              command: "days", argumentKey: "days", argumentDescription: "回看天数，1..730，默认 30",

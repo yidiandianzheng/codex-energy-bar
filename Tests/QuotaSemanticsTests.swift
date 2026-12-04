@@ -486,6 +486,61 @@ private func runAll(_ checks: [(inout [String]) -> Void]) -> Int32 {
     return 1
 }
 
+private func checkResetCredits(_ failures: inout [String]) {
+    let now = date("2026-12-31T15:00:00Z")! // 23:00 in Shanghai.
+    let epoch = now.timeIntervalSince1970
+
+    func card(_ status: String, _ expiry: TimeInterval?) -> RateLimitResetCredit {
+        RateLimitResetCredit(id: "fixture", resetType: "codexRateLimits", status: status, grantedAt: 0,
+                             expiresAt: expiry, title: nil, description: nil)
+    }
+    func info(_ count: Int, _ rows: [RateLimitResetCredit]?) -> ResetCreditRailInfo {
+        .make(.init(availableCount: count, credits: rows), now: now)
+    }
+    func expect(_ ok: Bool, _ reason: String) {
+        if !ok { failures.append("reset credits: " + reason) }
+    }
+
+    for n in [0, 1, 3, 17] {
+        let summary = RateLimitResetCreditsSummary(availableCount: n, credits: [])
+        expect(summary.availableCountText == "\(n) 张", "display the reported card count even without details")
+    }
+    expect(RateLimitResetCreditsSummary(availableCount: -1, credits: nil).availableCountText == nil, "invalid count stays unknown")
+    let next = card("available", epoch + 3600)
+    let other = RateLimitResetCredit(id: "second", resetType: "codexRateLimits", status: "available", grantedAt: 0,
+                                         expiresAt: epoch + 86_401, title: nil, description: nil)
+    let list = ResetCreditRailCards(summary: .init(availableCount: 3, credits: [other, next, next]), now: now)
+    expect(list.count == 3 && list.info(at: 0).urgent && !list.info(at: 1).urgent, "one row per available card in expiration order")
+    expect(list.info(at: 2).text == "到期待核", "partial or duplicated metadata never borrows an expiry")
+    expect(ResetCreditRailCards(summary: .init(availableCount: 0, credits: [next]), now: now).info(at: 0).text == "0 张", "no phantom card")
+    let mixed = info(4, [card("redeemed", epoch + 60), card("redeeming", epoch + 90),
+                         card("unknown", epoch + 100), card("available", epoch), card("available", nil),
+                         card("available", epoch + 90_000), next])
+    expect(mixed.text == "2027/01/01 00:00" && mixed.urgent, "nearest usable dated card in Shanghai, across years")
+    expect(info(1, [card("available", epoch + 60)]).text == "12/31 23:01", "same-year format")
+    expect(info(1, [card("available", epoch + 86_400)]).urgent, "exactly 24 hours")
+    expect(!info(1, [card("available", epoch + 86_401)]).urgent, "over 24 hours")
+    expect(info(0, [next]).text == "暂无可用卡", "zero count wins over stale row")
+    expect(ResetCreditRailInfo.make(nil, now: now).text == "状态未知", "missing summary")
+    expect(info(1, nil).text == "暂无明细" && info(1, []).text == "暂无明细", "count-only or empty rows")
+    expect(info(2, [card("available", epoch - 1), card("available", epoch)]).text == "明细已到期", "expired boundary")
+    expect(info(1, [card("unknown", epoch + 60)]).text == "状态待核", "unknown status")
+    for expiry: TimeInterval? in [nil, -1, .nan, .infinity, epoch * 1000] {
+        expect(info(1, [card("available", expiry)]).text == "到期未注明", "missing or invalid Unix seconds")
+    }
+    let json = #"{"id":"test","resetType":"codexRateLimits","status":"available","grantedAt":1,"expiresAt":"broken"}"#
+    let decoded = try? JSONDecoder().decode(RateLimitResetCredit.self, from: Data(json.utf8))
+    expect(decoded != nil && decoded?.expirationDate == nil, "invalid date must not discard the quota response")
+    let explicitNull = json.replacingOccurrences(of: #""broken""#, with: "null")
+    if let card = try? JSONDecoder().decode(RateLimitResetCredit.self, from: Data(explicitNull.utf8)) {
+        expect(info(1, [card]).text == "无到期时间", "explicit protocol null means no expiration")
+        expect(info(2, [card]).text != "无到期时间", "partial details cannot confirm all cards have no expiry")
+        let encoded = try? JSONEncoder().encode(card)
+        expect(encoded.flatMap { try? JSONDecoder().decode(RateLimitResetCredit.self, from: $0) } == card,
+               "explicit null survives Codable round trip")
+    } else { failures.append("reset credits: null expiry did not decode") }
+}
+
 exit(runAll([checkAccountClass, checkWindowLength, checkMetricClassification, checkBalanceEstimate,
              checkBalanceSampling, checkPace, checkComparablePool, checkConstraintOrdering,
-             checkReasonTitles]))
+             checkReasonTitles, checkResetCredits]))

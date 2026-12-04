@@ -101,7 +101,7 @@ enum EnergyCLI {
       energyctl advise                       只读调度建议 JSON：推荐账户、紧张程度、是否该换账户/等重置
       energyctl quota                        只读：每个账户的额度语义（百分比窗口 / 余额 / 积分 / 不可用）
       energyctl forecast                     只读：每个窗口的耗尽预测与使用节奏（按窗口真实长度）
-      energyctl video                        只读：LibTV 积分与试算分钟数、小云雀积分与价目（均为预计/官方只读，不含账户信息）
+      energyctl video                        只读视频算力：LibTV、小云雀与新片场 AIGC
       energyctl days [1..730]                只读：每日用量归档，默认 30 天
       energyctl usage json|csv               只读：把归档正文打到 stdout，不写文件
       energyctl show compact|quota|balance|projects|trends|system|pricing|radar|leaderboard|news

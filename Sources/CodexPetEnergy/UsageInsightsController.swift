@@ -51,6 +51,7 @@ private enum BalanceHistoryStore {
 final class UsageInsightsController {
     private let persists: Bool
     private let directory: URL
+    private let persistenceQueue = DispatchQueue(label: "codex.pet.energy.usage-history", qos: .utility)
     private var history: [String: [QuotaForecastSample]]
     private var balanceSamples: [String: [QuotaBalanceSample]]
     private var archive: UsageHistoryArchive
@@ -162,10 +163,20 @@ final class UsageInsightsController {
         }
         previousUsed = usedNow
 
-        archive = captureArchive(projectTotals: projectTotals, now: now)
+        let updatedArchive = captureArchive(projectTotals: projectTotals, now: now)
+        if let updatedArchive { archive = updatedArchive }
 
-        if persists, appended { QuotaHistoryStore.save(history, directory) }
-        if persists, balanceAppended { BalanceHistoryStore.save(balanceSamples, directory) }
+        if persists, appended || balanceAppended || updatedArchive != nil {
+            let quotaSamples = appended ? history : nil
+            let cashSamples = balanceAppended ? balanceSamples : nil
+            // 只把值类型快照交给单一写入队列。界面与导出立即读取新内存状态。
+            persistenceQueue.async { [directory] in
+                if let quotaSamples { QuotaHistoryStore.save(quotaSamples, directory) }
+                if let cashSamples { BalanceHistoryStore.save(cashSamples, directory) }
+                if let updatedArchive { UsageHistoryStore.save(updatedArchive, directory: directory) }
+            }
+        }
+
         return UsageInsightsSnapshot(generatedAt: now, archive: archive, forecasts: forecasts,
                                     pace: pace, alerts: alerts, headroom: headroom,
                                     constraint: triggered.first, metrics: metrics,
@@ -174,21 +185,23 @@ final class UsageInsightsController {
 
     /// 归档节流：项目用量每 30 秒刷新，但写盘最多每 5 分钟一次；跨天立即写一次新日。
     /// 价格口径未核对且本地日志没有模型归属，成本一律留空（显式未定价，不显示 $0.00）。
-    private func captureArchive(projectTotals: ProjectUsageTotals?, now: Date) -> UsageHistoryArchive {
-        guard persists, let totals = projectTotals else { return archive }
+    private func captureArchive(projectTotals: ProjectUsageTotals?, now: Date) -> UsageHistoryArchive? {
+        guard persists, let totals = projectTotals else { return nil }
         let last = lastArchiveCapture
         let crossedDay = last.map { UsageHistoryStore.dayKey($0) != UsageHistoryStore.dayKey(now) } ?? true
-        guard crossedDay || last.map({ now.timeIntervalSince($0) >= 300 }) ?? true else { return archive }
+        guard crossedDay || last.map({ now.timeIntervalSince($0) >= 300 }) ?? true else { return nil }
         let observation = UsageHistoryObservation(source: "codex", model: "unknown",
                                                    inputTokens: totals.inputTokens,
                                                    outputTokens: totals.outputTokens,
                                                    cachedInputTokens: totals.cachedInputTokens,
                                                    turnCount: totals.turnCount,
                                                    costUSD: nil, samples: 1, updatedAt: now)
-        let result = UsageHistoryStore.capture([observation], now: now, directory: directory)
         lastArchiveCapture = now
-        return result
+        return UsageHistoryStore.updating(archive, observations: [observation], now: now)
     }
+
+    /// 正常退出时等已排队的写入完成，保证重启后仍拿到最后入队的样本。
+    func flushPendingWrites() { persistenceQueue.sync {} }
 
     func exportJSON() -> Data? { UsageHistoryExport.jsonData(archive) }
     func exportCSV() -> String { UsageHistoryExport.csvText(archive) }

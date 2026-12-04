@@ -3,6 +3,14 @@ import SwiftUI
 struct QuotaResetCreditsCard: View {
     let summary: RateLimitResetCreditsSummary?
 
+    private func statusText(_ status: String) -> String {
+        switch status {
+        case "redeemed": return "已使用"
+        case "redeeming": return "正在使用"
+        default: return "使用状态待确认"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -10,7 +18,7 @@ struct QuotaResetCreditsCard: View {
                     .font(EnergyTypography.Icon.section).foregroundStyle(EnergyVisualStyle.computeAccent).accessibilityHidden(true)
                 Text("使用限额重置").font(EnergyTypography.Detail.section)
                 Spacer()
-                Text(summary.map { "可用 \($0.availableCount) 次" } ?? "暂不可用")
+                Text(summary?.availableCountText.map { "可用 " + $0 } ?? "暂不可用")
                     .font(EnergyTypography.Detail.caption).foregroundStyle(.primary)
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(EnergyVisualStyle.computeAccent.opacity(0.10), in: Capsule())
@@ -20,7 +28,7 @@ struct QuotaResetCreditsCard: View {
                     ForEach(credits) { credit in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(credit.displayTitle).font(EnergyTypography.Detail.label)
-                            Text(credit.expirationText()).font(EnergyTypography.Detail.body).foregroundStyle(.secondary)
+                            Text(credit.status == "available" ? credit.expirationText() : statusText(credit.status)).font(EnergyTypography.Detail.body).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }

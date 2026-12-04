@@ -159,7 +159,7 @@ import Foundation
                                                   now: base.addingTimeInterval(7_200))
         expect(staleAdvice["reason"] as? String == "readings-stale", "expired readings are reported as stale")
 
-        // 视频算力与编程账户完全分开：单独一份 payload，只含 LibTV / 小云雀，
+        // 视频算力与编程账户完全分开：单独一份 payload，只含 LibTV / 小云雀 / 新片场 AIGC，
         // 不出现 token、Cookie、路径或任何账户字段。
         let libtv = LibTVVideoComputeClient.makeReading(
             account: LibTVParsing.Account(plan: "至尊版VIP", rechargeUsablePower: 18, freeUsablePower: 20,
@@ -186,22 +186,31 @@ import Foundation
             update: XiaoyunqueUpdateEstimate(latestGrantAt: Date(timeIntervalSince1970: 1_794_649_476),
                                              nextUpdateAt: Date(timeIntervalSince1970: 1_797_241_476)),
             now: now)
+        let xinpianchang = XinpianchangVideoComputeClient.makeReading(
+            credit: XinpianchangCredit(points: 10_093.4, plan: "个人空间"), state: .ok, now: now)
         let video = ReadOnlyPayloads.video(VideoComputeSnapshot(generatedAt: now, lastAttemptAt: now,
-                                                                platforms: [libtv, xiaoyunque]), now: now)
+                                                                platforms: [libtv, xiaoyunque, xinpianchang]),
+                                           now: now)
         expect(video["ok"] as? Bool == true && video["readOnly"] as? Bool == true,
                "video keeps the read-only envelope")
         let platforms = video["platforms"] as? [[String: Any]] ?? []
-        expect(platforms.compactMap { $0["id"] as? String } == ["libtv", "xiaoyunque"],
-               "video payload lists LibTV then Xiaoyunque with their stable ids")
-        expect((platforms.first?["balance"] as? [String: Any])?["points"] as? Int == 35_336,
+        expect(platforms.compactMap { $0["id"] as? String } == ["libtv", "xiaoyunque", "xinpianchang"],
+               "video payload lists LibTV, Xiaoyunque then Xinpianchang with their stable ids")
+        func platform(_ id: String) -> [String: Any]? {
+            platforms.first { $0["id"] as? String == id }
+        }
+        expect((platform("libtv")?["balance"] as? [String: Any])?["points"] as? Int == 35_336,
                "video payload carries the LibTV usable points")
-        expect((platforms.last?["balance"] as? [String: Any])?["points"] as? Int == 6_330,
+        expect((platform("xiaoyunque")?["balance"] as? [String: Any])?["points"] as? Int == 6_330,
                "video payload carries the Xiaoyunque usable points")
-        expect((platforms.last?["balance"] as? [String: Any])?["updateIsEstimated"] as? Bool == true,
+        expect((platform("xiaoyunque")?["balance"] as? [String: Any])?["updateIsEstimated"] as? Bool == true,
                "the Xiaoyunque update date is flagged as estimated")
-        expect((platforms.last?["balance"] as? [String: Any])?["nextUpdateAt"] as? Int == 1_797_241_476,
+        expect((platform("xiaoyunque")?["balance"] as? [String: Any])?["nextUpdateAt"] as? Int == 1_797_241_476,
                "video payload carries the estimated next update")
-        expect(platforms.last?["state"] as? String == "ok", "a readable Xiaoyunque session reads as ok")
+        expect(platform("xiaoyunque")?["state"] as? String == "ok",
+               "a readable Xiaoyunque session reads as ok")
+        expect((platform("xinpianchang")?["balance"] as? [String: Any])?["points"] as? Double == 10_093.4,
+               "video payload carries the Xinpianchang creation coin balance")
         let videoText = String(data: (try? JSONSerialization.data(withJSONObject: video)) ?? Data(), encoding: .utf8) ?? ""
         expect(!videoText.contains("private@example.com") && !videoText.lowercased().contains("accesstoken"),
                "video payload never carries account or credential fields")

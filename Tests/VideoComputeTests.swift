@@ -3,7 +3,7 @@ import Foundation
 // 视频算力 fixture 回归：只编译纯模型 / 解析 / payload 文件，不依赖 SwiftUI，也不链 SQLite。
 // 覆盖 LibTV account / memberPower / 试算响应解析、分钟换算、单项失败保留、memberPower 回退，
 // 小云雀 credit / 价目 / 流水解析、预计更新日期、签名样例、状态组合，
-// 以及 payload 的 schema 与脱敏边界。
+// 新片场 AIGC 的 Shotlab 余额解析与状态组合，以及 payload 的 schema 与脱敏边界。
 
 private let now = date("2026-11-15T00:31:00+08:00")!
 
@@ -77,14 +77,14 @@ private func quoteFixture(_ power: Int) -> Data {
 }
 
 private func quoteOutcomes(sampleCosts: [Int?]) -> [LibTVQuoteOutcome] {
-    VideoQuoteCatalog.libtv.enumerated().map { index, definition in
+    VideoQuoteCatalog.libtv.prefix(sampleCosts.count).enumerated().map { index, definition in
         guard index < sampleCosts.count, let cost = sampleCosts[index] else {
             return LibTVVideoComputeClient.failedOutcome(definition)
         }
         return LibTVQuoteOutcome(definition: definition,
                                  sampleDurationSeconds: VideoQuoteCatalog.sampleDurationSeconds,
                                  sampleCost: Double(cost),
-                                 pointsPerSecond: Double(cost) / Double(VideoQuoteCatalog.sampleDurationSeconds))
+                                 pointsPerSecond: Double(cost) / Double(VideoQuoteCatalog.sampleDurationSeconds), quotedAt: now)
     }
 }
 
@@ -221,7 +221,7 @@ private func testComposition() {
           "LibTV 下次更新直接取官方 nextResetTime")
     check(reading.balance?.updateIsEstimated == false, "LibTV 的更新日期是官方值，不能标成推断")
     check(reading.pointsText == "35,336", "积分展示带千分位")
-    check(reading.quotes.count == 4, "四个固定试算组合都保留")
+    check(reading.quotes.count == 4 && reading.quotes.allSatisfy { $0.quotedAt == now }, "四笔试算及其独立采集时间都保留")
     check(reading.quotes.allSatisfy { $0.sampleDurationSeconds == 5 }, "LibTV 样本时长 5 秒")
 
     let expectedMinutes: [String: Double] = [
@@ -313,17 +313,19 @@ private func testXiaoyunquePriceParsing() {
     check(XiaoyunqueParsing.prices(from: Data(#"{"ret":"1014","data":{}}"#.utf8)).isEmpty,
           "非 0 ret 不产出价目")
 
+    let expected: [Double?] = [9, 7, 14, 33, 12, nil, nil, nil]
     let rates = VideoQuoteCatalog.xiaoyunque.map { $0.rate(from: xyqPrices) }
-    check(rates == [9, 7, 14, 33], "四项价目按资源 + 权益类型匹配：9 / 7 / 14 / 33 积分每秒")
+    check(rates == expected, "已返回价目按资源 + 权益类型匹配：9 / 7 / 14 / 33 积分每秒")
     check(xyqPrices["cc_biz_video_agent_seedance25_480p|draft"] == 9, "draft 单价挂在资源 + 权益键上")
     check(xyqPrices["cc_biz_video_agent_seedance25_480p"] == nil,
           "同一资源有两种权益价时不允许退化成裸资源键")
-    check(xyqPrices["draft"] == 9, "权益类型唯一时才可挂裸键")
+    check(xyqPrices["draft"] == nil, "权益类型不能跨资源匹配")
     check(xyqPrices["standard"] == nil, "权益类型不唯一时不挂裸键")
     check(XiaoyunqueParsing.priceKeys(for: VideoQuoteCatalog.xiaoyunqueSeedanceDraft480p)
             == ["cc_biz_video_agent_seedance25_480p|draft",
                 "cc_biz_video_agent_seedance25_draft_480p|draft",
-                "cc_biz_video_agent_seedance25_draft_480p", "draft"],
+                "cc_biz_video_agent_seedance25_480p|cc_biz_video_agent_seedance25_draft_480p",
+                "cc_biz_video_agent_seedance25_draft_480p"],
           "声明权益类型的组合只认这个权益：资源 + 权益 → 本行自己的资源 id → 裸权益")
     check(!XiaoyunqueParsing.priceKeys(for: VideoQuoteCatalog.xiaoyunqueSeedanceDraft480p)
             .contains("cc_biz_video_agent_seedance25_480p"),
@@ -349,9 +351,17 @@ private func testXiaoyunquePriceParsing() {
 """#
     check(VideoQuoteCatalog.xiaoyunqueSeedanceDraft480p.rate(from: XiaoyunqueParsing.prices(from: Data(splitResources.utf8))) == 9,
           "draft 价挂在点名资源 id 上时按裸 id 取到 9")
-    check(VideoQuoteCatalog.xiaoyunque.map { $0.rate(from: XiaoyunqueParsing.prices(from: Data(splitResources.utf8))) }
-          == [9, 7, 14, 33], "两套资源同时出现时四项价目仍是 9 / 7 / 14 / 33")
+    let split = XiaoyunqueParsing.prices(from: Data(splitResources.utf8))
+    let splitRates = VideoQuoteCatalog.xiaoyunque.map { $0.rate(from: split) }
+    check(splitRates == expected, "两套资源同时出现时四项价目仍是 9 / 7 / 14 / 33")
 
+    let fullBenefit = #"{"ret":0,"data":{"metadata_list":[{"resource_id":"cc_biz_video_agent_seedance25_720p","benefits_pay_strategy":[{"benefit_type":"cc_biz_video_agent_seedance25_720p","credit_unit_price":30},{"benefit_type":"cc_biz_video_agent_seedance25_720p_with_reference","credit_unit_price":20}]}]}}"#
+    let observed = XiaoyunqueReading.make(points: nil, memberPoints: nil, bonusPoints: nil,
+                                         rates: XiaoyunqueParsing.prices(from: Data(fullBenefit.utf8)), update: nil,
+                                         now: now.addingTimeInterval(40), quotedAt: now)
+    let priced = observed.quotes.filter(\.hasRate)
+    check(priced.count == 1 && priced.first?.rateText == "30/秒" && priced.first?.quotedAt == now,
+          "余额失败仍保留独立采集时间，仅匹配当前资源及无参考权益")
     let flattened = #"{"ret":0,"data":{"metadata_list":[{"resource_id":"cc_biz_video_agent_wan3_480p","benefits_pay_strategy":[{"benefit_type":"standard","credit_unit_price":7}]}]}}"#
     check(XiaoyunqueParsing.prices(from: Data(flattened.utf8))["cc_biz_video_agent_wan3_480p|standard"] == 7,
           "价目摊在策略层时也能读到")
@@ -431,15 +441,17 @@ private func testXiaoyunqueComposition() {
     check(reading.updateText == "2026-12-14 17:44:36", "更新日期显示到秒")
     check(reading.note?.contains("推断") == true, "note 说明推断口径")
 
-    check(reading.quotes.count == 4, "四项价目都列出")
-    check(reading.quotes.map(\.rateText) == ["9/秒", "7/秒", "14/秒", "33/秒"], "每秒价来自价目接口")
-    check(reading.quotes.map(\.minutesText) == ["11.7", "15.1", "7.5", "3.2"], "分钟换算 11.7 / 15.1 / 7.5 / 3.2")
+    check(reading.quotes.count == 8, "八项价目都列出")
+    check(reading.quotes.map(\.rateText) == ["9/秒", "7/秒", "14/秒", "33/秒", "12/秒", "—", "—", "—"], "每秒价来自价目接口")
+    check(reading.quotes.map(\.minutesText) == ["11.7", "15.1", "7.5", "3.2", "8.8", "—", "—", "—"], "分钟换算 11.7 / 15.1 / 7.5 / 3.2")
     checkClose(reading.quotes.map(\.minutesRemaining)[0] ?? -1, 11.7222, message: "6330/9/60 = 11.72 分钟")
     check(reading.quotes.allSatisfy { $0.sampleDurationSeconds == 1 }, "小云雀样本时长按 1 秒表达")
     check(reading.quotes.allSatisfy { $0.sampleCost == nil }, "价目接口不给样本消耗，不编一个")
-    check(reading.quotes.allSatisfy { $0.failureText == nil }, "四项都有价，不留失败原因")
+    check(reading.quotes.filter(\.hasRate).allSatisfy { $0.failureText == nil }, "有价项不留失败原因")
     check(reading.quotes.map(\.id) == ["xiaoyunque-seedance-2.5-draft-480p", "xiaoyunque-wan-3.0-480p",
-                                       "xiaoyunque-wan-3.0-720p", "xiaoyunque-wan-3.0-1080p"],
+                                       "xiaoyunque-wan-3.0-720p", "xiaoyunque-wan-3.0-1080p",
+                                       "xiaoyunque-seedance-2.5-standard-480p", "xiaoyunque-seedance-2.5-standard-720p",
+                                       "xiaoyunque-seedance-2.5-standard-1080p", "xiaoyunque-seedance-2.5-standard-4k"],
           "报价 id 稳定")
 }
 
@@ -448,9 +460,9 @@ private func testXiaoyunquePartialFailures() {
     let noPrices = xiaoyunqueReading(rates: [:], failure: "小云雀价目无法解析")
     check(noPrices.state == .ok, "价目失败不拖垮积分")
     check(noPrices.pointsText == "6,330", "价目失败时积分仍是 6,330")
-    check(noPrices.quotes.count == 4, "四项都保留")
-    check(noPrices.quotes.allSatisfy { !$0.hasRate }, "没有价目时不填价")
-    check(noPrices.quotes.map(\.failureText) == Array(repeating: "价目读取失败", count: 4),
+    check(noPrices.quotes.count == 8, "八项都保留")
+    check(noPrices.quotes.allSatisfy { !$0.hasRate && $0.quotedAt == nil }, "没有价目时不填价")
+    check(noPrices.quotes.map(\.failureText) == Array(repeating: "价目读取失败", count: 8),
           "小云雀行内原因写「价目读取失败」")
     check(noPrices.quotes.allSatisfy { $0.minutesText == "—" }, "没有价目时分钟数显示未知")
     check(noPrices.note?.contains("部分数据读取失败") == true, "note 说明哪部分失败")
@@ -470,17 +482,102 @@ private func testXiaoyunquePartialFailures() {
     check(noPoints.state.message == "小云雀服务忙，请稍后重试", "失败原因用接口口径")
     check(noPoints.balance?.points == nil, "失败时不填 0 积分")
     check(noPoints.showsData == false, "失败时卡片不展示数值")
-    check(noPoints.quotes.count == 4, "失败时价目行仍在，只缺分钟数")
+    check(noPoints.quotes.count == 8, "失败时价目行仍在，只缺分钟数")
     check(noPoints.quotes.allSatisfy { $0.minutesText == "—" }, "积分未知时不折算分钟数")
 
     // 文案由客户端在缺登录 / 读不到本机数据时使用，这里钉住字句。
     let unconfigured = XiaoyunqueReading.unconfigured("未检测到小云雀本机登录数据，请先在小云雀客户端登录")
     check(unconfigured.state.name == "unconfigured" && unconfigured.showsData == false,
           "未登录是 unconfigured，不是 0 积分")
-    check(unconfigured.quotes.count == 4, "未登录也列出固定四档")
+    check(unconfigured.quotes.count == 8, "未登录也列出既有档位")
     check(unconfigured.quotes.allSatisfy { $0.failureText == "价目读取失败" }, "未登录时价目行说明读取失败")
     let failed = XiaoyunqueReading.failed("小云雀本机登录数据无法读取")
     check(failed.state.name == "failed", "本机数据打不开是 failed")
+}
+
+// MARK: - 新片场 AIGC（Shotlab）
+
+/// `shotlab credits balance --json` 的真实形状：钱包给原子数与小数位，空间名用于套餐位。
+private let xpcBalanceFixture = #"""
+{"ok":true,"data":{"payer_id":"10617818","payer_type":"personal","space":{"name":"个人空间","space_id":"10617818","space_type":"personal","readable":true,"writable":true},"wallet":{"balance_atomic":100934,"currency":"creation_coin","decimal_places":1,"display_amount":"10093.4","status":"available"}}}
+"""#
+
+private func testXinpianchangParsing() {
+    guard let credit = XinpianchangParsing.credit(from: Data(xpcBalanceFixture.utf8)) else {
+        failures.append("新片场余额 fixture 应能解析")
+        return
+    }
+    checkClose(credit.points, 10_093.4, message: "100934 / 10^1 = 10093.4 创作币")
+    check(credit.plan == "个人空间", "空间名放进套餐位")
+
+    let displayOnly = #"{"ok":true,"data":{"wallet":{"display_amount":"88.5"}}}"#
+    checkClose(XinpianchangParsing.credit(from: Data(displayOnly.utf8))?.points, 88.5,
+               message: "没有原子数时退回 display_amount")
+    check(XinpianchangParsing.credit(from: Data(#"{"ok":true,"data":{"wallet":{}}}"#.utf8)) == nil,
+          "没有余额字段时不编造 0")
+    check(XinpianchangParsing.credit(from: Data(#"{"ok":false,"error":{"code":"network_error"}}"#.utf8)) == nil,
+          "ok 为 false 不解析成余额")
+    check(XinpianchangParsing.credit(from: Data("not json".utf8)) == nil, "坏 JSON 不解析成余额")
+
+    check(XinpianchangParsing.failureState(
+        from: Data(#"{"ok":false,"error":{"code":"network_error","message":"网络请求未确认"}}"#.utf8))
+            == .failed("Shotlab 网络请求失败，请稍后重试"), "网络错误给可读分类")
+    check(XinpianchangParsing.failureState(
+        from: Data(#"{"ok":false,"error":{"code":"invalid_credentials","message":"登录失效"}}"#.utf8))
+            == .unconfigured("Shotlab 登录已失效，请重新登录 Shotlab"), "登录失效按未配置处理")
+    check(XinpianchangParsing.failureState(
+        from: Data(#"{"ok":false,"error":{"code":"other","message":"余额服务维护"}}"#.utf8))
+            == .failed("余额服务维护"), "其它错误保留官方文案")
+    check(XinpianchangParsing.failureState(from: Data(#"{"ok":true,"data":{}}"#.utf8)) == nil,
+          "成功响应没有失败状态")
+}
+
+private func testXinpianchangComposition() {
+    let credit = XinpianchangParsing.credit(from: Data(xpcBalanceFixture.utf8))
+    let reading = XinpianchangVideoComputeClient.makeReading(credit: credit, state: .ok, now: now)
+    check(reading.id == "xinpianchang" && reading.kind == .xinpianchang, "新片场平台 id / kind 稳定")
+    check(reading.title == "新片场 AIGC", "卡片标题")
+    check(reading.railTitle == "新片场", "rail 用短标题")
+    check(reading.pointsText == "10,093.4", "创作币按既有口径显示，小数保留 1 位")
+    check(reading.railAccessibilityValue.contains("创作币 10,093.4"), "竖条读出新片场本位单位")
+    check(reading.plan == "个人空间", "空间名作为套餐位展示")
+    check(reading.balance?.expiresAt == nil && reading.balance?.nextUpdateAt == nil,
+          "CLI 不提供到期 / 更新日期时不编造")
+    check(reading.quotes.isEmpty, "不伪造视频报价")
+    check(reading.note?.contains("Shotlab") == true, "note 说明数据来自本机 Shotlab CLI")
+
+    let missing = XinpianchangVideoComputeClient.makeReading(
+        credit: nil, state: .unconfigured(XinpianchangVideoComputeClient.missingCLIMessage), now: now)
+    check(missing.state.name == "unconfigured" && missing.showsData == false,
+          "没有 CLI 时是未配置，不是 0 积分")
+    check(missing.railValueText == "没充值", "rail 未配置短词")
+}
+
+private func testXinpianchangCLIOutput() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let executable = directory.appendingPathComponent("shotlab-fixture")
+    let client = XinpianchangVideoComputeClient(executableURL: executable, timeout: 5)
+
+    func writeScript(_ body: String) throws {
+        try ("#!/bin/sh\n" + body).write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    }
+
+    try writeScript("""
+    /bin/dd if=/dev/zero bs=1024 count=512 1>&2 2>/dev/null
+    printf '%s' '\(xpcBalanceFixture)'
+    """)
+    checkClose(client.fetch(now: now).balance?.points, 10_093.4,
+               message: "进程写满 stderr 后仍能返回 stdout 的余额")
+
+    try writeScript("""
+    printf '%s' '{"ok":false,"error":{"code":"invalid_credentials"}}' >&2
+    exit 1
+    """)
+    check(client.fetch(now: now).state == .unconfigured("Shotlab 登录已失效，请重新登录 Shotlab"),
+          "stderr 上的结构化错误能识别失效登录")
 }
 
 // MARK: - 时间文案与倒计时
@@ -518,18 +615,20 @@ private func testCountdownText() {
 private func testPayload() {
     let libtv = libtvReady()
     let xiaoyunque = xiaoyunqueReading()
+    let xinpianchang = XinpianchangVideoComputeClient.makeReading(
+        credit: XinpianchangParsing.credit(from: Data(xpcBalanceFixture.utf8)), state: .ok, now: now)
     let snapshot = VideoComputeSnapshot(generatedAt: now, lastAttemptAt: now,
-                                        platforms: [libtv, xiaoyunque])
+                                        platforms: [libtv, xiaoyunque, xinpianchang])
     let payload = VideoComputePayload.build(snapshot, now: now)
 
     check(payload["ok"] as? Bool == true && payload["schemaVersion"] as? Int == 2,
           "payload 带 ok / schemaVersion 2")
     check(payload["readOnly"] as? Bool == true, "payload 明确只读")
-    check(payload["platformCount"] as? Int == 2, "只有两个视频平台")
+    check(payload["platformCount"] as? Int == 3, "三个视频平台")
     check(payload["generatedAt"] as? Int == Int(now.timeIntervalSince1970), "generatedAt 是 Unix 秒")
     let platforms = payload["platforms"] as? [[String: Any]] ?? []
-    check(platforms.compactMap { $0["id"] as? String } == ["libtv", "xiaoyunque"],
-          "平台顺序固定为 LibTV 在前、小云雀在后")
+    check(platforms.compactMap { $0["id"] as? String } == ["libtv", "xiaoyunque", "xinpianchang"],
+          "平台顺序固定为 LibTV、小云雀、新片场")
     check(platforms.allSatisfy { $0["localBalance"] == nil && $0["running"] == nil },
           "schema 2 里任何平台都不许再出现 localBalance / running 字段")
 
@@ -555,7 +654,7 @@ private func testPayload() {
     check(libtvQuotes.first?["sampleDurationSeconds"] as? Int == 5, "LibTV 样本 5 秒")
     check(libtvQuotes.first?["minutesText"] as? String == "29.4", "分钟文案 29.4")
 
-    let xyqJSON = platforms.last ?? [:]
+    let xyqJSON = platforms.first { $0["id"] as? String == "xiaoyunque" } ?? [:]
     check(xyqJSON["state"] as? String == "ok", "小云雀 state = ok")
     let xyqBalance = xyqJSON["balance"] as? [String: Any] ?? [:]
     check(xyqBalance["points"] as? Int == 6_330, "payload 小云雀 points = 6330")
@@ -565,12 +664,21 @@ private func testPayload() {
     check(xyqBalance["updateText"] as? String == "2026-12-14 17:44:36", "payload 更新日期文案到秒")
     check(xyqBalance["updateCountdownText"] as? String == "剩 29天 17:13:36", "payload 更新倒计时到秒")
     let xyqQuotes = xyqJSON["quotes"] as? [[String: Any]] ?? []
-    check(xyqQuotes.count == 4, "小云雀四个报价都在 payload")
-    check(xyqQuotes.compactMap { $0["pointsPerSecond"] as? Int } == [9, 7, 14, 33], "每秒价 9/7/14/33")
-    check(xyqQuotes.compactMap { $0["minutesText"] as? String } == ["11.7", "15.1", "7.5", "3.2"],
+    check(xyqQuotes.count == 8, "小云雀八个报价都在 payload")
+    check(xyqQuotes.compactMap { $0["pointsPerSecond"] as? Int } == [9, 7, 14, 33, 12], "每秒价 9/7/14/33")
+    check(xyqQuotes.compactMap { $0["minutesText"] as? String } == ["11.7", "15.1", "7.5", "3.2", "8.8", "—", "—", "—"],
           "分钟文案 11.7/15.1/7.5/3.2")
     check(xyqQuotes.allSatisfy { ($0["sampleDurationSeconds"] as? Int) == 1 }, "小云雀样本时长 1 秒")
     check(xyqQuotes.allSatisfy { $0["sampleCost"] is NSNull }, "价目接口没有样本消耗")
+
+    let xpcJSON = platforms.first { $0["id"] as? String == "xinpianchang" } ?? [:]
+    check(xpcJSON["state"] as? String == "ok", "新片场 state = ok")
+    let xpcBalance = xpcJSON["balance"] as? [String: Any] ?? [:]
+    check(xpcBalance["points"] as? Double == 10_093.4, "payload 新片场 points = 10093.4")
+    check(xpcBalance["expiresAt"] is NSNull && xpcBalance["nextUpdateAt"] is NSNull,
+          "新片场没有到期 / 更新日期就是 null")
+    check(xpcJSON["plan"] as? String == "个人空间", "payload 带空间名")
+    check((xpcJSON["quotes"] as? [[String: Any]])?.isEmpty == true, "新片场不伪造报价")
 
     let wire = String(data: (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(),
                       encoding: .utf8) ?? ""
@@ -589,17 +697,22 @@ private func testPayload() {
     check(degradedWire.contains("小云雀本机登录数据无法读取"), "失败原因如实带出")
     check(!degradedWire.contains("6330"), "小云雀失败时不残留上次数值")
 
-    // summary 只放摘要，但两平台的分钟数与更新日期都要在。
+    // summary 只放摘要，但三平台的分钟数、更新日期与余额都要在。
     let summary = VideoComputePayload.summary(snapshot, now: now)
     let summaryText = String(data: (try? JSONSerialization.data(withJSONObject: summary)) ?? Data(),
                              encoding: .utf8) ?? ""
     check(summaryText.contains("29.4") && summaryText.contains("11.7"), "status 摘要含两平台分钟数")
     check(summaryText.contains("2026-12-14 17:44:36"), "status 摘要含小云雀预计更新日期")
     let summaryPlatforms = summary["platforms"] as? [[String: Any]] ?? []
-    check(summaryPlatforms.compactMap { $0["id"] as? String } == ["libtv", "xiaoyunque"], "摘要顺序稳定")
-    check(summaryPlatforms.last?["updateIsEstimated"] as? Bool == true, "摘要也标 estimated")
-    check(summaryPlatforms.last?["updateCountdownText"] as? String == "剩 29天 17:13:36",
+    check(summaryPlatforms.compactMap { $0["id"] as? String } == ["libtv", "xiaoyunque", "xinpianchang"],
+          "摘要顺序稳定")
+    let summaryXYQ = summaryPlatforms.first { $0["id"] as? String == "xiaoyunque" }
+    check(summaryXYQ?["updateIsEstimated"] as? Bool == true, "摘要也标 estimated")
+    check(summaryXYQ?["updateCountdownText"] as? String == "剩 29天 17:13:36",
           "摘要带秒级更新倒计时")
+    let summaryXPC = summaryPlatforms.first { $0["id"] as? String == "xinpianchang" }
+    check(summaryXPC?["points"] as? Double == 10_093.4 && summaryXPC?["balanceText"] as? String == "10,093.4",
+          "摘要带新片场创作币")
     check(!summaryText.contains("alice@example.com"), "摘要不含账户信息")
 }
 
@@ -653,20 +766,22 @@ private func testSanitisingAndCredentials() {
 private func testCatalog() {
     check(VideoQuoteCatalog.sampleDurationSeconds == 5, "LibTV 官方试算样本 5 秒")
     check(VideoQuoteCatalog.xiaoyunqueSampleDurationSeconds == 1, "小云雀价目按每秒表达")
-    check(VideoQuoteCatalog.libtv.count == 4 && VideoQuoteCatalog.xiaoyunque.count == 4,
-          "两组各四个固定组合")
+    check(VideoQuoteCatalog.libtv.contains { $0.modelID == "star-video2.5" && $0.resolution == "4k" } && VideoQuoteCatalog.xiaoyunque.count == 8,
+          "正式档包含 4K，保留平台独立目录")
     let ids = (VideoQuoteCatalog.libtv + VideoQuoteCatalog.xiaoyunque).map(\.id)
     check(Set(ids).count == ids.count, "报价 id 全局唯一")
     check(VideoQuoteCatalog.libtv.allSatisfy { $0.resourceID == nil }, "LibTV 组合不需要资源 id")
     check(VideoQuoteCatalog.xiaoyunque.allSatisfy { $0.resourceID != nil }, "小云雀组合必须带资源 id")
     check(VideoQuoteCatalog.xiaoyunqueSeedanceDraft480p.benefitType == "draft", "Seedance 走 draft 档")
-    check(VideoQuoteCatalog.xiaoyunque.dropFirst().allSatisfy { $0.benefitType == nil },
+    check(VideoQuoteCatalog.xiaoyunque.filter { $0.modelID == "wan3.0" }.allSatisfy { $0.benefitType == nil },
           "Wan 三档按资源 id 区分")
-    check(VideoPlatformReading.loading.count == 2
-            && VideoPlatformReading.loading.map(\.id) == ["libtv", "xiaoyunque"],
-          "首屏两个平台都是 loading")
+    check(VideoPlatformReading.loading.count == 3
+            && VideoPlatformReading.loading.map(\.id) == ["libtv", "xiaoyunque", "xinpianchang"],
+          "首屏三个平台都是 loading")
     check(VideoComputeSnapshot.loading.platform("xiaoyunque")?.state.name == "loading",
           "快照能按 id 取到小云雀")
+    check(VideoComputeSnapshot.loading.platform("xinpianchang")?.state.name == "loading",
+          "快照能按 id 取到新片场")
 }
 
 // MARK: - 侧边条（rail）视频算力区
@@ -675,8 +790,14 @@ private func testCatalog() {
 private func railReading(_ id: String, kind: VideoPlatformKind, state: VideoComputeState,
                          points: Double?, expiresAt: Date? = nil,
                          nextUpdateAt: Date? = nil, estimated: Bool = false) -> VideoPlatformReading {
-    VideoPlatformReading(id: id,
-                         title: kind == .libtv ? VideoPlatformReading.libtvTitle : VideoPlatformReading.xiaoyunqueTitle,
+    let title: String
+    switch kind {
+    case .libtv: title = VideoPlatformReading.libtvTitle
+    case .xiaoyunque: title = VideoPlatformReading.xiaoyunqueTitle
+    case .xinpianchang: title = VideoPlatformReading.xinpianchangTitle
+    }
+    return VideoPlatformReading(id: id,
+                         title: title,
                          kind: kind, state: state,
                          balance: VideoBalance(points: points, memberPoints: nil, bonusPoints: nil,
                                                expiresAt: expiresAt, nextResetAt: nextUpdateAt,
@@ -706,6 +827,10 @@ private func testRailPresentation() {
           "rail 用 LibTV 短标题")
     check(railReading("xiaoyunque", kind: .xiaoyunque, state: .ok, points: 6_330).railTitle == "小云雀",
           "rail 用小云雀短标题")
+    check(railReading("xinpianchang", kind: .xinpianchang, state: .ok, points: 10_093.4).railTitle == "新片场",
+          "rail 用新片场短标题")
+    check(railReading("xinpianchang", kind: .xinpianchang, state: .ok, points: 10_093.4).railValueText == "10,093.4",
+          "rail 显示新片场创作币")
 
     // 三态：ok / stale 给积分，loading / failed / unconfigured 给短词。
     let ok = railReading("libtv", kind: .libtv, state: .ok, points: 35_048,
@@ -733,7 +858,7 @@ private func testRailPresentation() {
     check(railReading("libtv", kind: .libtv, state: .loading, points: nil).railValueText == "…", "加载中用省略号")
     check(railReading("libtv", kind: .libtv, state: .failed("读取失败"), points: nil).railValueText == "失败",
           "失败用短词")
-    check(railReading("libtv", kind: .libtv, state: .unconfigured("未配置凭据"), points: nil).railValueText == "未配",
+    check(railReading("libtv", kind: .libtv, state: .unconfigured("未配置凭据"), points: nil).railValueText == "没充值",
           "未配置用短词")
     check(railReading("libtv", kind: .libtv, state: .ok, points: nil).railValueText == "—",
           "ok 但缺数值也不填 0")
@@ -743,18 +868,95 @@ private func testRailPresentation() {
     check(!leaky.railHelpText.contains("/Users/") && !leaky.railHelpText.contains("token="),
           "rail 文案不带本机路径与凭据")
 
-    // loading 兜底：快照里还没有平台时给两条占位，窗口高度与内容才不会错位。
+    // loading 兜底：快照里还没有平台时给三条占位，窗口高度与内容才不会错位。
     let empty = VideoComputeSnapshot(platforms: [])
-    check(empty.railReadings.count == 2, "空快照兜底成两条占位")
-    check(empty.railReadings.map(\.id) == [VideoPlatformReading.libtvID, VideoPlatformReading.xiaoyunqueID],
-          "兜底顺序固定为 libtv、xiaoyunque")
+    check(empty.railReadings.count == 3, "空快照兜底成三条占位")
+    check(empty.railReadings.map(\.id) == [VideoPlatformReading.libtvID, VideoPlatformReading.xiaoyunqueID,
+                                           VideoPlatformReading.xinpianchangID],
+          "兜底顺序固定为 libtv、xiaoyunque、xinpianchang")
     check(empty.railReadings.allSatisfy { $0.state == .loading }, "兜底一律是 loading，不冒充数值")
     let filled = VideoComputeSnapshot(platforms: [ok, estimated])
     check(filled.railReadings == [ok, estimated], "有平台时原样返回，不重排")
 }
 
+// 两个平台请求交错时，仅合并本次返回的平台；整批加入已在跑的平台。
+private func testScopedMonitor() {
+    let lock = NSLock()
+    var calls: [VideoPlatformKind: Int] = [:]
+    let gate = DispatchSemaphore(value: 0)
+    let monitor = VideoComputeMonitor(timeout: 2) { kind, _ in
+        lock.lock()
+        calls[kind, default: 0] += 1
+        let call = calls[kind]
+        lock.unlock()
+        if kind == .xinpianchang, call == 1 {
+            _ = gate.wait(timeout: .now() + 2)
+        }
+        if kind == .xinpianchang, call == 2 {
+            return VideoPlatformReading(id: kind.rawValue, title: "测试平台", kind: kind, state: .failed("服务异常"))
+        }
+        return railReading(kind.rawValue, kind: kind, state: .ok, points: 17)
+    }
+    var snapshot = VideoComputeSnapshot.loading
+    var active: Set<VideoPlatformKind> = []
+    monitor.onSnapshot = { snapshot = $0; active = $1 }
+    func waitFor(_ until: () -> Bool) -> Bool {
+        let limit = Date().addingTimeInterval(3)
+        while !until(), Date() < limit {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        return until()
+    }
+    monitor.refresh(platform: .xinpianchang)
+    check(waitFor { active == [.xinpianchang] }, "单平台重试只触发目标")
+    monitor.refresh()
+    check(waitFor { snapshot.libtv?.state == .ok && snapshot.xiaoyunque?.state == .ok && active == [.xinpianchang] },
+          "整批可先收回其它平台，保留目标平台的在途状态")
+    gate.signal()
+    check(waitFor { snapshot.xinpianchang?.state == .ok && active.isEmpty }, "本次成功写回")
+    let first = snapshot
+    monitor.refresh(platform: .xinpianchang)
+    check(waitFor { snapshot.xinpianchang?.state == .failed("服务异常") && active.isEmpty }, "失败只改目标卡")
+    check(first.xinpianchang?.lastSuccessAt != nil && snapshot.xinpianchang?.lastSuccessAt == first.xinpianchang?.lastSuccessAt &&
+          snapshot.xinpianchang?.balance == nil, "保留平台成功时间，失败不带旧余额")
+    check(first.libtv == snapshot.libtv && first.xiaoyunque == snapshot.xiaoyunque, "其它平台时间和余额原样保留")
+    lock.lock()
+    let counts = calls
+    lock.unlock()
+    check(counts == [.libtv: 1, .xiaoyunque: 1, .xinpianchang: 2], "单次重试不多发请求，重叠的整批不重复读取")
+    check(VideoPlatformKind.allCases.map { $0.officialURL.absoluteString } ==
+          ["https://www.liblib.tv/", "https://www.xiaoyunque.com/home", "https://aigc.xinpianchang.com/"],
+          "各平台官网按钮指向已核对的完整页面地址")
+    check(XinpianchangParsing.failureState(from: Data(#"{"ok":false,"error":{"code":"upstream_error"}}"#.utf8))
+        == .failed("新片场余额服务返回异常（upstream_error）。可打开官网核对当前空间余额。"), "上游错误附中文说明")
+}
+
+private func testLowCreditHighlight() {
+    for kind in VideoPlatformKind.allCases {
+        var reading = railReading(kind.rawValue, kind: kind, state: .ok, points: 299.99)
+        func isLow() -> Bool { CreditAlert.isLow(reading.currentPoints(at: now)) }
+        check(isLow() && reading.railValueText == "<300", "低余额进位时显示低于提醒线：\(kind)")
+        reading.balance?.points = 300
+        check(!isLow(), "300 不标红：\(kind)")
+        reading.balance?.points = 0
+        check(isLow(), "真实零余额标红：\(kind)")
+        reading.balance?.expiresAt = now
+        check(!isLow(), "已到期余额不标红：\(kind)")
+        reading.balance?.expiresAt = nil
+        for state in [VideoComputeState.loading, .unconfigured("未配置"), .failed("失败"), .stale("过期")] {
+            reading.state = state
+            check(!isLow(), "非实时状态不标红：\(kind) \(state)")
+        }
+        reading.state = .ok
+        reading.balance?.points = nil
+        check(!isLow(), "缺余额不标红：\(kind)")
+    }
+}
+
 // MARK: - 入口
 
+testLowCreditHighlight()
+testScopedMonitor()
 testAccountParsing()
 testMemberPowerParsing()
 testQuoteParsing()
@@ -767,6 +969,10 @@ testXiaoyunqueHistoryParsing()
 testXiaoyunqueSignature()
 testXiaoyunqueComposition()
 testXiaoyunquePartialFailures()
+testXinpianchangParsing()
+testXinpianchangComposition()
+do { try testXinpianchangCLIOutput() }
+catch { failures.append("新片场 CLI fixture 无法运行：\(error)") }
 testCountdownText()
 testPayload()
 testSanitisingAndCredentials()

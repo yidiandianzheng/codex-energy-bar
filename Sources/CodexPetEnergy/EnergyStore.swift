@@ -26,16 +26,19 @@ final class EnergyStore: ObservableObject {
     @Published private(set) var lastBalanceUpdate: Date?
     @Published private(set) var hasLoadedBalances = false
 
-    /// 视频算力：独立于编程账户的只读快照（LibTV 积分 / 官方试算分钟数、小云雀官方积分 / 价目）。
+    /// 视频算力：独立于编程账户的只读快照（LibTV 积分 / 官方试算分钟数、小云雀官方积分 / 价目、
+    /// 新片场 AIGC 的 Shotlab 创作币余额）。
     /// 不进入 BalanceProvider.allCases、balanceAdvice 或 Mini 紧凑栏。
     @Published private(set) var videoCompute = VideoComputeSnapshot.loading
-    @Published private(set) var isRefreshingVideoCompute = false
+    @Published private(set) var refreshingVideoPlatforms: Set<VideoPlatformKind> = []
+    var isRefreshingVideoCompute: Bool { !refreshingVideoPlatforms.isEmpty }
+    var retryVideoPlatform: (VideoPlatformKind) -> Void = { _ in }
 
-    func beginVideoComputeRefresh() { isRefreshingVideoCompute = true }
+    func beginVideoComputeRefresh() { refreshingVideoPlatforms = Set(VideoPlatformKind.allCases) }
 
-    func applyVideoCompute(_ snapshot: VideoComputeSnapshot) {
+    func applyVideoCompute(_ snapshot: VideoComputeSnapshot, refreshing: Set<VideoPlatformKind> = []) {
         videoCompute = snapshot
-        isRefreshingVideoCompute = false
+        refreshingVideoPlatforms = refreshing
     }
 
     /// 侧边条（rail）的视频平台行。只读同一份 `videoCompute` 快照，不另发请求；
@@ -45,6 +48,16 @@ final class EnergyStore: ObservableObject {
 
     /// rail 视频区的行数（不含标题行）；快照为空时是 loading 占位的 2 行。
     var railVideoRows: Int { railVideoReadings.count }
+
+    func railLayout(screenHeight: CGFloat) -> EnergyPanelLayout.RailContent {
+        let accounts = compactBalanceReadings
+        let codex = accounts.first { $0.id == BalanceReading.codexID }
+        let video = railVideoReadings
+        return EnergyPanelLayout.railContent(readings: accounts, videoRows: video.count,
+            screenHeight: screenHeight, resetCreditCount: resetCredits?.availableCount ?? 0,
+            codexDateCount: codex?.windows.count ?? 0,
+            videoDateCount: video.reduce(0) { $0 + $1.railDateLines.count })
+    }
 
     /// 今日用量（本机差值累计，见 DailyUsage.swift）。
     @Published private(set) var todayUsage = TodayUsageSnapshot.empty
@@ -294,24 +307,26 @@ final class EnergyStore: ObservableObject {
         isRefreshingBalances = !refreshingBalanceIDs.isEmpty
     }
     func setRefreshingBalances(_ ids: Set<String>) {
-        refreshingBalanceIDs = ids
-        isRefreshingBalances = !ids.isEmpty
+        if refreshingBalanceIDs != ids { refreshingBalanceIDs = ids }
+        if isRefreshingBalances != !ids.isEmpty { isRefreshingBalances = !ids.isEmpty }
     }
 
     func applyBalance(_ reading: BalanceReading) {
         var reading = reading
         reading.resetStatusText = grokResetTracker.observe(reading, now: startsTimers ? .now : clockNow)
+        var nextBalances = balances
         if let index = balances.firstIndex(where: { $0.id == reading.id }) {
-            balances[index] = reading.retainingLastSuccess(balances[index])
+            nextBalances[index] = reading.retainingLastSuccess(balances[index])
         } else {
-            balances.append(reading)
+            nextBalances.append(reading)
+            nextBalances.sort { lhs, rhs in
+                let left = BalanceProvider(rawValue: lhs.id).flatMap { BalanceProvider.allCases.firstIndex(of: $0) } ?? Int.max
+                let right = BalanceProvider(rawValue: rhs.id).flatMap { BalanceProvider.allCases.firstIndex(of: $0) } ?? Int.max
+                return left < right
+            }
         }
-        balances.sort { lhs, rhs in
-            let left = BalanceProvider(rawValue: lhs.id).flatMap { BalanceProvider.allCases.firstIndex(of: $0) } ?? Int.max
-            let right = BalanceProvider(rawValue: rhs.id).flatMap { BalanceProvider.allCases.firstIndex(of: $0) } ?? Int.max
-            return left < right
-        }
-        hasLoadedBalances = true
+        if nextBalances != balances { balances = nextBalances }
+        if !hasLoadedBalances { hasLoadedBalances = true }
         updateHiddenBalances()
         recordDailyUsage(reading)
         refreshInsights()
@@ -325,6 +340,8 @@ final class EnergyStore: ObservableObject {
         let next = insightsController.record(readings: allBalanceReadings, projectTotals: totals, now: now)
         if insights != next { insights = next }
     }
+
+    func flushUsageHistory() { insightsController.flushPendingWrites() }
 
     /// 导出本机归档到 Application Support，返回写出的文件路径。
     /// 导出内容是纯聚合数据：不含凭据、会话正文、项目绝对路径。

@@ -1,5 +1,14 @@
 import SwiftUI
 
+extension BalanceReading {
+    /// 精度较低的显示格式可能把低于提醒线的积分四舍五入到线上的整数。
+    func formattedBalanceValue(_ text: String) -> String {
+        isCreditBalance ? CreditAlert.display(text, amount: numericValue) : text
+    }
+
+    var displayValueText: String? { valueText.map(formattedBalanceValue) }
+}
+
 /// One account cell in the redesigned compact bar: title above, big number
 /// below, whole cell clickable.
 struct CompactAccountCell: View {
@@ -42,7 +51,7 @@ struct CompactAccountCell: View {
                     }
                     Text(valueText)
                         .font(EnergyTypography.Mini.value)
-                        .foregroundStyle(isAvailable ? .primary : .secondary)
+                        .foregroundStyle(reading.hasLowCredits ? EnergyVisualStyle.railLowBalanceAccent : (isAvailable ? Color.primary : Color.secondary))
                         .lineLimit(1)
                         .minimumScaleFactor(isDense ? 0.65 : 0.85)
                 }
@@ -104,21 +113,21 @@ struct CompactAccountCell: View {
             if ["qwenwork", "qoder", "trae"].contains(reading.id), let number = numeric {
                 // Keep the exact balance (one decimal) instead of "2K"; this is
                 // the number the user checks against 千问办公 itself.
-                return String(format: "%.1f", number)
+                return reading.formattedBalanceValue(String(format: "%.1f", number))
             }
             if isDense, ["deepseek", "workbuddy", "workbuddyintl", "dumate"].contains(reading.id),
                let number = numeric {
-                return compactDecimal(number)
+                return reading.formattedBalanceValue(compactDecimal(number))
             }
             switch reading.id {
             case "deepseek":
-                if let number = numeric { return compactDecimal(number) }
+                if let number = numeric { return reading.formattedBalanceValue(compactDecimal(number)) }
             case "workbuddy", "workbuddyintl", "dumate":
-                if let number = numeric { return compactDecimal(number) }
+                if let number = numeric { return reading.formattedBalanceValue(compactDecimal(number)) }
             default:
                 break
             }
-            if let value = reading.valueText {
+            if let value = reading.displayValueText {
                 return reading.unitSuffix == "%" ? "\(value)%" : value
             }
             return "—"
@@ -129,17 +138,17 @@ struct CompactAccountCell: View {
         }
     }
 
-    /// rail 账户行的显示形态：短词（失败 / 未配 / 读取中）走 `Mini.unit` 字号，
+    /// rail 账户行的显示形态：状态短词走 `Mini.unit` 字号，
     /// 数字走 `Mini.value` 字号。字号判定留在视图，取值全部在这里，自检才测得到。
     static func railValue(for reading: BalanceReading) -> RailValue {
         switch reading.state {
         case .failed: return .message("失败")
-        case .unconfigured: return .message("未配")
+        case .unconfigured: return .message("没充值")
         case .loading: return .message("…")
         case .ok, .stale:
             let numeric = reading.numericValue.flatMap { $0.isFinite ? $0 : nil }
             if let number = numeric, railCreditIDs.contains(reading.id) {
-                return .number(railGrouped(number, keepsDecimal: true))
+                return .number(reading.formattedBalanceValue(railGrouped(number, keepsDecimal: true)))
             }
             // 其余账户沿用横条同一套文案：百分比、¥ 金额、千问办公 / Qoder / Trae
             // 的完整数字都不变，只把横条为窄行准备的 K / M 缩写还原成同值完整数字。
@@ -258,7 +267,7 @@ struct CompactAccountCell: View {
     private var accessibilityValue: String {
         switch reading.state {
         case .ok, .stale:
-            let value = [reading.unitPrefix, reading.valueText, reading.unitSuffix].compactMap { $0 }.joined()
+            let value = [reading.unitPrefix, reading.displayValueText, reading.unitSuffix].compactMap { $0 }.joined()
             return [isRecommended ? "推荐使用" : nil, value, secondaryText].compactMap { $0 }.joined(separator: "，")
         case .loading:
             return "正在读取"

@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         panelController = EnergyPanelController(
             store: store,
+            retestVideo: { [weak self] in self?.videoMonitor.refresh() },
             refreshBalances: { [weak self] in
                 guard let self else { return }
                 self.store.beginBalanceRefresh()
@@ -99,8 +100,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         balanceMonitor.onRefreshing = { [weak self] ids in self?.store.setRefreshingBalances(ids) }
         balanceMonitor.onReading = { [weak self] reading in self?.store.applyBalance(reading) }
         balanceMonitor.onFinished = { [weak self] in self?.store.finishBalanceRefresh() }
-        videoMonitor.onLoading = { [weak self] in self?.store.beginVideoComputeRefresh() }
-        videoMonitor.onSnapshot = { [weak self] snapshot in self?.store.applyVideoCompute(snapshot) }
+        store.retryVideoPlatform = { [weak self] kind in self?.videoMonitor.refresh(platform: kind) }
+        videoMonitor.onSnapshot = { [weak self] snapshot, refreshing in
+            self?.store.applyVideoCompute(snapshot, refreshing: refreshing)
+        }
         store.beginRefresh()
         store.beginProjectRefresh()
         store.beginBalanceRefresh()
@@ -143,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controlServer.stop()
         rateLimitClient.stop()
         projectUsageMonitor.stop()
+        store.flushUsageHistory()
     }
 }
 
@@ -160,6 +164,14 @@ if launchArguments.first == "--cli" {
     // 不移动光标、不注入系统事件、不弹真实菜单，也不读写用户偏好。
     MainActor.assumeIsolated {
         exit(RightClickSelfTest.run(arguments: Array(launchArguments.dropFirst(index + 1))) ? EXIT_SUCCESS : EXIT_FAILURE)
+    }
+} else if launchArguments == ["--reset-cards"] {
+    MainActor.assumeIsolated {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        let delegate = ResetCardsWindow()
+        application.delegate = delegate
+        withExtendedLifetime(delegate) { application.run() }
     }
 } else if launchArguments.contains("--self-test") {
     MainActor.assumeIsolated {

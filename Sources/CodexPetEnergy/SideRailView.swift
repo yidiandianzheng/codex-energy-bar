@@ -8,7 +8,12 @@ import SwiftUI
 struct SideRailView: View {
     let readings: [BalanceReading]
     let advice: UsageAdvice
-    let rows: Int
+    @AppStorage(APIBenefitSnapshot.storageKey) var apiBenefitData = Data()
+    var codexResetRows: Int = 0
+    let resetCreditViewportRows: Int
+    let showsAPIBenefit: Bool
+    let resetCredits: RateLimitResetCreditsSummary?
+    let now: Date
     let showAccount: (String) -> Void
 
     var radarSnapshot: ResetRadarSnapshot? = nil
@@ -32,9 +37,6 @@ struct SideRailView: View {
     var showVideo: () -> Void = {}
 
     var body: some View {
-        // 三段分组：真实低余额（<30%）置顶 → 失败 / 未配置 → 其余按原顺序。
-        // 再按行数截断：真正的告警永远不会被截掉，也不会被「未配 / 失败」挤下去。
-        let visible = Array(EnergyPanelLayout.railOrderedReadings(readings).prefix(max(rows, 0)))
         VStack(spacing: 0) {
             // 竖条只有这条顶部区域参与窗口拖动；`PanelDragRegion` 是给
             // `PanelContentView.isHeaderDragPoint` 的命中标记，本身不接收事件。
@@ -43,7 +45,7 @@ struct SideRailView: View {
                 .background(PanelDragRegion())
 
             VStack(spacing: 0) {
-                ForEach(Array(visible.enumerated()), id: \.element.id) { index, reading in
+                ForEach(Array(readings.enumerated()), id: \.element.id) { index, reading in
                     SideRailRow(
                         reading: reading,
                         isRecommended: advice.recommendedID == reading.id,
@@ -53,6 +55,15 @@ struct SideRailView: View {
                     .overlay(alignment: .top) {
                         if index > 0 { separator }
                     }
+                    if reading.id == BalanceReading.codexID {
+                        ForEach(reading.windows.prefix(codexResetRows)) { window in
+                            codexResetRow(window, reading: reading)
+                        }
+                    }
+                    if resetCreditViewportRows > 0, reading.id == BalanceReading.codexID {
+                        resetCreditSection(reading)
+                        if showsAPIBenefit { apiBenefitRow }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -61,6 +72,123 @@ struct SideRailView: View {
             pricingRow
             statusStrip
         }
+    }
+
+    private func codexResetRow(_ window: BalanceWindowReading, reading: BalanceReading) -> some View {
+        let title = window.title.replacingOccurrences(of: "账户 · ", with: "") + "重置"
+        let date = window.resetAt.map { EnergyLogic.statusBarResetDateText($0) } ?? "未提供"
+        let value: String
+        switch reading.state {
+        case .ok: value = date
+        default: value = window.resetAt == nil ? date : "上次 \(date)"
+        }
+        return Button { showAccount(reading.id) } label: {
+            HStack(spacing: 2) {
+                Text(title)
+                Spacer(minLength: 1)
+                Text(value).monospacedDigit().layoutPriority(1)
+            }
+            .font(EnergyTypography.Mini.unit)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .padding(.horizontal, EnergyPanelLayout.railContentInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(EnergyPressStyle())
+        .frame(height: EnergyPanelLayout.railDateHeight)
+        .background(CompactActionRegion(target: .account(reading.id)))
+        .help("Codex \(title) · \(value)")
+        .accessibilityLabel("Codex \(title)")
+        .accessibilityValue(value)
+    }
+
+    @ViewBuilder
+    private func resetCreditSection(_ codex: BalanceReading) -> some View {
+        let cards = ResetCreditRailCards(summary: resetCredits, now: now)
+        if cards.count > resetCreditViewportRows {
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(0..<cards.count, id: \.self) { index in
+                        resetCreditRow(codex, cards: cards, index: index)
+                    }
+                }
+            }
+            .frame(height: CGFloat(resetCreditViewportRows) * EnergyPanelLayout.railResetCreditHeight)
+            .background(CompactActionRegion(target: .account(codex.id)))
+        } else {
+            ForEach(0..<cards.count, id: \.self) { index in
+                resetCreditRow(codex, cards: cards, index: index)
+                    .background(CompactActionRegion(target: .account(codex.id)))
+            }
+        }
+    }
+
+    private func resetCreditRow(_ codex: BalanceReading, cards: ResetCreditRailCards, index: Int) -> some View {
+        let info = cards.info(at: index)
+        let title = (resetCredits?.availableCount ?? 0) > 0 ? "重置卡 \(index + 1)/\(cards.count)" : "重置卡"
+        let lastKnown: Bool
+        switch codex.state {
+        case .ok: lastKnown = false
+        default: lastKnown = resetCredits != nil
+        }
+        let urgent = info.urgent && !lastKnown
+        let value = (lastKnown ? "上次 " : "") + info.text
+        let detail = (lastKnown ? "上次读取。" : "") + (urgent ? "24 小时内到期。" : "") + info.detail
+        return Button { showAccount(codex.id) } label: {
+            HStack(spacing: 3) {
+                Image(systemName: urgent ? "exclamationmark.triangle.fill" : "ticket")
+                    .font(EnergyTypography.Icon.tiny)
+                Text(title).font(EnergyTypography.Mini.caption)
+                Spacer(minLength: 1)
+                Text(value).font(urgent ? EnergyTypography.Mini.unit.weight(.semibold) : EnergyTypography.Mini.unit)
+                    .monospacedDigit().layoutPriority(1)
+
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .foregroundStyle(urgent ? EnergyVisualStyle.railLowBalanceAccent : Color.secondary)
+            .padding(.horizontal, EnergyPanelLayout.railContentInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .frame(height: EnergyPanelLayout.railResetCreditHeight)
+        .buttonStyle(EnergyPressStyle())
+        .help(detail + "单击打开 Codex 账户详情。")
+        .accessibilityLabel("Codex " + title)
+        .accessibilityValue(detail)
+    }
+
+    private var apiBenefitRow: some View {
+        let snapshot = APIBenefitSnapshot.load(from: apiBenefitData)
+        let monthly = snapshot?.monthlyRailText ?? "待登记"
+        let balance = snapshot?.balanceRailText(at: now)
+        return Button { showAccount(BalanceReading.codexID) } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "creditcard").font(EnergyTypography.Icon.tiny)
+                Text("API 权益").font(EnergyTypography.Mini.caption)
+                Spacer(minLength: 1)
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(monthly)
+                    if let balance { Text(balance) }
+                }
+                .font(EnergyTypography.Mini.unit)
+                .monospacedDigit()
+                .minimumScaleFactor(0.75)
+            }
+            .lineLimit(1)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, EnergyPanelLayout.railContentInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .frame(height: EnergyPanelLayout.railAPIBenefitHeight)
+        .background(CompactActionRegion(target: .account(BalanceReading.codexID)))
+        .buttonStyle(EnergyPressStyle())
+        .help(([snapshot?.organization, monthly, balance].compactMap { $0 } + ["点击查看 Codex 账户详情"]).joined(separator: " · "))
+        .accessibilityLabel("Codex API 订阅权益")
+        .accessibilityValue([monthly, balance].compactMap { $0 }.joined(separator: "，"))
     }
 
     /// 固定排在账户行之后、省钱灯行之前的视频算力区：一行标题 + 每平台一行积分。
@@ -74,11 +202,11 @@ struct SideRailView: View {
                     .overlay(alignment: .top) { separator }
                 ForEach(Array(videoPlatforms.prefix(videoRows))) { platform in
                     RailVideoRow(reading: platform, action: showVideo)
-                        .frame(height: EnergyPanelLayout.railVideoRowHeight)
+                        .frame(height: EnergyPanelLayout.railVideoRowHeight + CGFloat(platform.railDateLines.count) * EnergyPanelLayout.railDateHeight)
                         .overlay(alignment: .top) { separator }
                 }
             }
-            .frame(height: EnergyPanelLayout.railVideoHeight(videoRows), alignment: .top)
+            .frame(height: EnergyPanelLayout.railVideoHeight(videoRows, dateRows: videoPlatforms.prefix(videoRows).reduce(0) { $0 + $1.railDateLines.count }), alignment: .top)
         }
     }
 
@@ -157,7 +285,7 @@ private struct SideRailRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: isStale ? 1 : 6) {
                 // 每行不放账户图标或推荐星标：它们和名字重复，还会把名字挤成
                 // "Work…dy AI"。窄行里名字才是识别依据，左边缘直接对齐内容边距。
                 Text(reading.title)
@@ -166,6 +294,12 @@ private struct SideRailRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if isStale {
+                    Image(systemName: "clock")
+                        .font(EnergyTypography.Icon.tiny)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
                 value
                     .frame(width: EnergyPanelLayout.railValueWidth, alignment: .trailing)
                     .layoutPriority(1)
@@ -195,9 +329,9 @@ private struct SideRailRow: View {
             }
             switch statusValue {
             case .message(let text):
-                // 失败 / 未配 / 加载中不用 17pt 数值字号：11pt 才装得下两个汉字，
+                // 状态短词用 11pt，给数值列留出显示空间，
                 // 也避免把「—」误读成真实读数。颜色只用次要色：这些状态是「没结论」，
-                // 不是低余额，1.5.19 把它们标成告警红只会让真正的 5% 淹没在红字里。
+                // 读数可用时才判断是否需要余额提醒。
                 Text(text)
                     .font(EnergyTypography.Mini.unit)
                     .foregroundStyle(.secondary)
@@ -207,7 +341,7 @@ private struct SideRailRow: View {
                     .font(EnergyTypography.Mini.value)
                     .foregroundStyle(isLow ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(0.7)
             }
         }
     }
@@ -219,9 +353,14 @@ private struct SideRailRow: View {
         CompactAccountCell.railValue(for: reading)
     }
 
-    /// 真实的低余额（<30%）才标红；失败 / 未配置是「没结论」，不标红也不再置顶。
+    /// 按账户的余额单位判断是否标红。
     private var isLow: Bool {
         EnergyPanelLayout.railEmphasizesLowBalance(reading)
+    }
+
+    private var isStale: Bool {
+        if case .stale = reading.state { return true }
+        return false
     }
 
     /// 竖条账户行不参与窗口拖动，拖动只从顶部拖拽条开始。
@@ -234,6 +373,7 @@ private struct SideRailRow: View {
     private var helpText: String {
         var parts: [String] = []
         if isRecommended { parts.append("推荐使用") }
+        if isStale { parts.append("旧数据") }
         if let message = reading.stateMessage { parts.append(message) }
         let unit = CompactAccountCell.railValueDescription(for: reading)
         if !unit.isEmpty { parts.append(unit) }
@@ -243,9 +383,12 @@ private struct SideRailRow: View {
 
     private var accessibilityValue: String {
         switch reading.state {
-        case .ok, .stale:
+        case .ok:
             let value = [reading.unitPrefix, reading.valueText, reading.unitSuffix].compactMap { $0 }.joined()
             return [isRecommended ? "推荐使用" : nil, value].compactMap { $0 }.joined(separator: "，")
+        case .stale(let message):
+            let value = [reading.unitPrefix, reading.valueText, reading.unitSuffix].compactMap { $0 }.joined()
+            return "旧数据，\(value)，\(message)"
         case .loading:
             return "正在读取"
         case .unconfigured(let message), .failed(let message):
@@ -333,7 +476,7 @@ private struct RailVideoHeader: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .help("视频算力：LibTV 与小云雀的只读积分与到期信息，单击查看总览")
+        .help("视频算力：LibTV、小云雀与新片场 AIGC 的只读积分信息，单击查看总览")
         .accessibilityLabel("视频算力，查看总览")
         .accessibilityAddTraits(.isButton)
     }
@@ -349,16 +492,28 @@ private struct RailVideoRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                Text(reading.railTitle)
-                    .font(EnergyTypography.Mini.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                value
-                    .frame(width: EnergyPanelLayout.railVideoValueWidth, alignment: .trailing)
-                    .layoutPriority(1)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Text(reading.railTitle)
+                        .font(EnergyTypography.Mini.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    value
+                        .frame(width: EnergyPanelLayout.railVideoValueWidth, alignment: .trailing)
+                        .layoutPriority(1)
+                }
+                .frame(height: EnergyPanelLayout.railVideoRowHeight)
+                ForEach(reading.railDateLines, id: \.self) { line in
+                    Text(line)
+                        .font(EnergyTypography.Mini.unit)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(height: EnergyPanelLayout.railDateHeight)
+                }
             }
             .padding(.horizontal, EnergyPanelLayout.railContentInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -378,7 +533,9 @@ private struct RailVideoRow: View {
             if showsNumber {
                 Text(reading.railValueText)
                     .font(EnergyTypography.Mini.value)
-                    .foregroundStyle(isStale ? Color.secondary : Color.primary)
+                    .foregroundStyle(CreditAlert.isLow(reading.currentPoints())
+                                     ? EnergyVisualStyle.railLowBalanceAccent
+                                     : (isStale ? Color.secondary : Color.primary))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             } else {

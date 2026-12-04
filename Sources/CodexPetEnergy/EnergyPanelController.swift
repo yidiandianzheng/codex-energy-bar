@@ -25,6 +25,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     }
 
     private let store: EnergyStore
+    private var aboutWindow: NSWindow?
+    private let retestVideo: () -> Void
     private let refreshData: () -> Void
     private let refreshBalances: () -> Void
     private let panel: EnergyFloatingPanel
@@ -44,9 +46,9 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     private var compactOrigin: CGPoint?
     private var lastCompactAccountCount = 0
     /// 竖条视频区上一次占用的平台行数；行数不变就不重排窗口。
-    private var lastRailVideoRows = 0
 
-    init(store: EnergyStore, refreshBalances: @escaping () -> Void, refreshData: @escaping () -> Void) {
+    init(store: EnergyStore, retestVideo: @escaping () -> Void = {}, refreshBalances: @escaping () -> Void, refreshData: @escaping () -> Void) {
+        self.retestVideo = retestVideo
         self.store = store
         self.refreshData = refreshData
         self.refreshBalances = refreshBalances
@@ -67,10 +69,13 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
                 store: store,
                 refresh: refreshData,
                 showMore: { [weak self] in self?.showMore() },
-                railRowCapacity: { [weak self] videoRows in
-                    self?.railRowCapacity(videoRows: videoRows)
-                        ?? EnergyPanelLayout.railRowCapacity(
-                            screenHeight: NSScreen.main?.visibleFrame.height ?? 0, videoRows: videoRows)
+                railScreenHeight: { [weak self] in
+                    (self?.panel.screen ?? NSScreen.main)?.visibleFrame.height ?? 0
+                },
+                railSizeDidChange: { [weak self] in
+                    guard let self, self.store.mode == .compact, self.store.panelForm == .rail,
+                          !self.rcTestQuietPageSwitch else { return }
+                    self.resizeRail()
                 }
             ),
             menuProvider: { [weak self] in self?.makeMenu() ?? NSMenu() },
@@ -114,25 +119,17 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         // Accounts appear/disappear from the compact bar when clients start or
         // quit (or auto-hide is toggled): the window must follow the visible
         // row count, otherwise it keeps a stale height and clips or pads.
-        compactAccountsObserver = Publishers.CombineLatest3(store.$hiddenBalanceIDs, store.$balances, store.$videoCompute)
+        compactAccountsObserver = Publishers.CombineLatest(store.$hiddenBalanceIDs, store.$balances)
             .dropFirst()
             // Published emits before the stored value changes; calculate after both updates settle.
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _, _ in
+            .sink { [weak self] _, _ in
                 guard let self else { return }
                 let newCount = self.store.compactBalanceReadings.count
                 let oldCount = self.lastCompactAccountCount
                 self.lastCompactAccountCount = newCount
-                // 视频区固定占两行，只有平台条数真的变了才需要跟着改窗口高度；
-                // 积分数值刷新不改变行数，所以不 resize，避免每 15 分钟抖一次窗口。
-                let newVideoRows = self.store.railVideoRows
-                let oldVideoRows = self.lastRailVideoRows
-                self.lastRailVideoRows = newVideoRows
-                // 竖条每个账户占一行：行数变化就是高度变化，直接重排。
-                if self.store.mode == .compact, self.store.panelForm == .rail {
-                    if newCount != oldCount || newVideoRows != oldVideoRows { self.resize(for: .compact) }
-                    return
-                }
+                // The rail observes its rendered size, including changes caused only by reordering.
+                if self.store.mode == .compact, self.store.panelForm == .rail { return }
                 let oldRows = EnergyPanelLayout.accountRows(for: oldCount)
                 let newRows = EnergyPanelLayout.accountRows(for: newCount)
                 guard oldRows != newRows else { return }
@@ -152,7 +149,6 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseDown])
         statusItem = item
         lastCompactAccountCount = store.compactBalanceReadings.count
-        lastRailVideoRows = store.railVideoRows
         observePanelVisibility()
         showInitialPanel()
     }
@@ -323,17 +319,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         )
     }
 
-    /// 竖条账户行的容量：视频算力区先占位，剩下的屏高才分给账户行。
-    private func railRowCapacity(videoRows: Int) -> Int {
-        let height = (panel.screen ?? NSScreen.main)?.visibleFrame.height ?? 0
-        return EnergyPanelLayout.railRowCapacity(screenHeight: height, videoRows: videoRows)
-    }
-
     private func railSize() -> CGSize {
-        EnergyPanelLayout.railSize(rows: EnergyPanelLayout.railRows(
-            visibleAccounts: store.compactBalanceReadings.count,
-            capacity: railRowCapacity(videoRows: store.railVideoRows)),
-            videoRows: store.railVideoRows)
+        store.railLayout(screenHeight: (panel.screen ?? NSScreen.main)?.visibleFrame.height ?? 0).size
     }
 
     /// 竖条换尺寸时固定上边缘，并停在可见范围内；贴边状态继续保持。
@@ -942,10 +929,19 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 
     @objc private func showAbout() {
-        let version = AppVersionInfo.current
-        let alert = NSAlert(); alert.messageText = "算力环"
-        alert.informativeText = "\(version.aboutText)\n显示账户实际额度与上海时区当天的本地 Token。\n唯一安装位置：~/Applications/算力环.app\n更新日志：仓库根目录 CHANGELOG.md"
-        alert.addButton(withTitle: "好"); alert.runModal()
+        if aboutWindow == nil {
+            let content = UpgradeAboutView(store: store, retest: retestVideo)
+            let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+            window.title = "关于算力环 · 升级自检"
+            window.styleMask = [.titled, .closable, .resizable]
+            window.isReleasedWhenClosed = false
+            window.contentMinSize = NSSize(width: 430, height: 330)
+            window.setContentSize(NSSize(width: 520, height: 470))
+            window.center()
+            aboutWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        aboutWindow?.makeKeyAndOrderFront(nil)
     }
 
     @objc private func changeSize(_ sender: NSMenuItem) {

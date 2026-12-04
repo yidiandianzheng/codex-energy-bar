@@ -15,27 +15,14 @@ func freshTracker() -> AccountUsageTracker {
 let now = Date(timeIntervalSince1970: 1_800_000_000)
 let ids = ["codex", "deepseek", "doubao", "workbuddy", "workbuddyintl", "dumate", "qwenwork", "qoder", "trae"]
 
-// 1. 无任何使用记录 → 纯能力排序，百度搭子垫底
+// 未置顶的豆包始终排在其他编程账户后，高频访问也不改变其他账户排序。
 let idle = AccountRankingEngine(tracker: freshTracker()).orderedIDs(ids, now: now)
-check(idle.first == "codex", "zero usage: codex ranks first (capability 100)")
-check(idle.last == "dumate", "zero usage: 百度搭子 ranks last (user feedback: weakest)")
-check(idle == ["codex", "deepseek", "workbuddy", "workbuddyintl", "qwenwork", "qoder", "doubao", "trae", "dumate"],
-      "zero usage: full order follows capability weights, got \(idle)")
-
-// 2. 高频使用也不能把 Codex 挤下第一；豆包在其余账户中升到最前
+check(idle == ["codex", "deepseek", "workbuddy", "workbuddyintl", "qwenwork", "qoder", "trae", "dumate", "doubao"],
+      "zero usage: default order, got \(idle)")
 let heavyTracker = freshTracker()
 for _ in 0..<20 { heavyTracker.recordOpen(id: "doubao", now: now) }
-let heavy = AccountRankingEngine(tracker: heavyTracker).orderedIDs(ids, now: now)
-check(heavy.first == "codex", "heavy usage: codex stays first, got \(heavy.first ?? "nil")")
-check(heavy.count > 1 && heavy[1] == "doubao", "heavy usage: 豆包 moves to second, got \(heavy.prefix(2))")
-check(heavy.last == "dumate", "heavy usage: 百度搭子 still last")
-
-// 3. 频率让同档账户拉开：豆包用 5 次 → 排在 trae 前面（两者能力同为 70）
-let midTracker = freshTracker()
-for _ in 0..<5 { midTracker.recordOpen(id: "doubao", now: now) }
-let mid = AccountRankingEngine(tracker: midTracker).orderedIDs(ids, now: now)
-check((mid.firstIndex(of: "doubao") ?? 99) < (mid.firstIndex(of: "trae") ?? 99),
-      "mid usage: 豆包 outranks trae (same capability, frequency breaks tie)")
+check(AccountRankingEngine(tracker: heavyTracker).orderedIDs(ids, now: now) == idle,
+      "Doubao usage must not change other accounts' relative ranking")
 
 // 4. Codex 固定第一；手动置顶决定其余账户的顺序
 let pinSuite = "AccountRankingPinTests"
@@ -55,8 +42,9 @@ pins.toggle("trae")
 let cleared = AccountRankingEngine(tracker: freshTracker(), pinnedIDs: pins.orderedIDs).orderedIDs(ids, now: now)
 check(cleared.first == "codex", "unpin: clearing all pins keeps codex first, got \(cleared.first ?? "nil")")
 
-// 5. 稳定排序：同分保持原始顺序（doubao 与 trae 能力同为 70 且都无记录）
-check(idle.firstIndex(of: "doubao")! < idle.firstIndex(of: "trae")!, "stable: tie keeps original order")
+// 同分的普通账户仍保持输入顺序。
+check(AccountRankingEngine(tracker: freshTracker()).orderedIDs(["b", "a"], now: now) == ["b", "a"],
+      "stable: tie keeps original order")
 
 // 6. 衰减：3 天前的一次打开 ≈ 今天 0.5 次；10 天后只剩 ~0.1
 let decayTracker = freshTracker()

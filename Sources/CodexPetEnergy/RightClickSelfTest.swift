@@ -742,7 +742,7 @@ extension RightClickSelfTest {
                               named: [(String, CGPoint)]) -> BaselineSweepResult {
         let marker = NSMenu(title: "基线标记菜单")
         marker.addItem(withTitle: "基线路径捕获", action: nil, keyEquivalent: "")
-        let view = EnergyPanelView(store: store, refresh: {}, showMore: {}, railRowCapacity: { _ in 4 })
+        let view = EnergyPanelView(store: store, refresh: {}, showMore: {}, railScreenHeight: { size.height })
         let container = BaselinePanelContentView(rootView: view, menuProvider: { marker },
                                                  isCompact: { store.mode == .compact })
         let window = NSWindow(contentRect: CGRect(x: -30_000, y: -30_000, width: size.width, height: size.height),
@@ -788,7 +788,7 @@ extension RightClickSelfTest {
         guard !points.isEmpty else { return [] }
         let marker = NSMenu(title: "基线标记菜单（无当前事件）")
         marker.addItem(withTitle: "基线路径捕获", action: nil, keyEquivalent: "")
-        let view = EnergyPanelView(store: store, refresh: {}, showMore: {}, railRowCapacity: { _ in 4 })
+        let view = EnergyPanelView(store: store, refresh: {}, showMore: {}, railScreenHeight: { size.height })
         let container = BaselinePanelContentView(rootView: view, menuProvider: { marker },
                                                  isCompact: { store.mode == .compact })
         let window = NSWindow(contentRect: CGRect(x: -30_000, y: -30_000, width: size.width, height: size.height),

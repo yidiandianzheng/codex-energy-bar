@@ -71,6 +71,23 @@ if case .failed(let message) = doubaoExpired.state, message.contains("重新登�
 let doubaoEmpty = DoubaoQuotaParser.reading(from: Data(#"{"code":0,"data":{}}"#.utf8))
 if case .failed = doubaoEmpty.state {} else { failures.append("doubao without windows must fail") }
 
+// 免费体验 / 订阅过期：接口正常、只是账号没有订阅窗口，不能报成「版本已变化」。
+let doubaoFree = DoubaoQuotaParser.reading(from: Data(#"""
+{"code":0,"data":{"current_subscription":{"display":{"short_name":"免费体验"}},
+"member_info":{"hasActiveSubscription":false},"window_limit_section":{}}}
+"""#.utf8))
+if case .unconfigured(let message) = doubaoFree.state,
+   message.contains("免费体验") && message.contains("订阅额度") {
+} else {
+    failures.append("doubao free tier should be unconfigured with the plan name")
+}
+let doubaoActiveButEmpty = DoubaoQuotaParser.reading(from: Data(#"""
+{"code":0,"data":{"member_info":{"hasActiveSubscription":true},"window_limit_section":{}}}
+"""#.utf8))
+if case .failed = doubaoActiveButEmpty.state {} else {
+    failures.append("an active subscription without windows still looks like a contract change")
+}
+
 
 // ── 千问办公 ──────────────────────────────────────────────────────────────
 let qwenFreeJSON = #"""
@@ -195,12 +212,14 @@ let traeBroken = TraeUsageParser.reading(usage: Data("not json".utf8))
 if case .failed = traeBroken.state {} else { failures.append("trae malformed payload must fail") }
 
 // ── Gemini ────────────────────────────────────────────────────────────────
-let geminiJSON = #"""
-{"userTier":"TIER1","usage":[
-{"budgetPoolType":"GXU_WEEKLY","gxu":{"windowRefreshesAt":"2026-10-27T14:23:06.029147Z","pctUsed":0.02,"title":"Weekly limit"}},
-{"budgetPoolType":"GXU_FIVE_HOURLY","gxu":{"windowRefreshesAt":"2026-10-26T09:23:06.029036Z","pctUsed":0.4,"title":"Current usage"}}]}
-"""#
-let gemini = GeminiUsageParser.reading(usage: Data(geminiJSON.utf8), gaiaID: "gaia-demo")
+// GetUsageInfo now answers protobuf only: user_tier in field 2, repeated usage
+// in field 3, each pool carrying gxu (refresh timestamp / pct_used / title).
+let gemini = GeminiUsageParser.reading(
+    usage: geminiUsageFixture(tier: 2, pools: [
+        (type: 2, pctUsed: 0.02, seconds: 1_796_134_986, title: "Weekly limit"),
+        (type: 1, pctUsed: 0.4, seconds: 1_795_688_586, title: "Current usage"),
+    ]),
+    gaiaID: "gaia-demo")
 check(gemini.state == .ok, "gemini fixture should decode as ok")
 check(gemini.valueText == "60" && gemini.unitSuffix == "%", "gemini headline is the remaining 5-hour window")
 check(gemini.percent == 60, "gemini converts pctUsed into remaining percentage")
@@ -208,22 +227,25 @@ check(gemini.windows.count == 2 && gemini.windows[0].id == GeminiUsageParser.fiv
       && gemini.windows[0].isPrimary, "gemini promotes the 5-hour window")
 check(gemini.windows[1].id == GeminiUsageParser.weeklyID && gemini.windows[1].remainingPercent == 98,
       "gemini keeps the weekly window as a secondary line")
+check(gemini.windows[0].resetAt == Date(timeIntervalSince1970: 1_795_688_586.029036),
+      "gemini reads the protobuf timestamp into the reset time")
 check(gemini.detail?.contains("Pro") == true && gemini.detail?.contains("本周已用 2%") == true,
       "gemini keeps the plan tier and weekly usage")
 check(gemini.sourceIdentity?.hasPrefix("gemini:") == true, "gemini derives an identity from the Gaia ID")
 
-let geminiExhausted = GeminiUsageParser.reading(usage: Data(#"""
-{"userTier":"TIER1","usage":[{"budgetPoolType":"GXU_FIVE_HOURLY","gxu":{"pctUsed":1.0}}]}
-"""#.utf8))
+let geminiExhausted = GeminiUsageParser.reading(
+    usage: geminiUsageFixture(tier: 2, pools: [
+        (type: 1, pctUsed: 1.0, seconds: 1_795_688_586, title: "Current usage"),
+    ]))
 check(geminiExhausted.percent == 0 && geminiExhausted.caption == "当前用量已用尽",
       "gemini marks an exhausted current window")
 
-let geminiMissing = GeminiUsageParser.reading(usage: Data(#"{"userTier":"TIER1","usage":[]}"#.utf8))
+let geminiMissing = GeminiUsageParser.reading(usage: geminiUsageFixture(tier: 2, pools: []))
 if case .failed = geminiMissing.state {} else {
     failures.append("gemini without usage windows must fail instead of inventing a quota")
 }
 
-let geminiBroken = GeminiUsageParser.reading(usage: Data("not json".utf8))
+let geminiBroken = GeminiUsageParser.reading(usage: Data([0x6e, 0x6f, 0x74]))
 if case .failed = geminiBroken.state {} else { failures.append("gemini malformed payload must fail") }
 
 func sampleVarint(_ value: UInt64) -> [UInt8] {
@@ -239,6 +261,29 @@ func sampleVarint(_ value: UInt64) -> [UInt8] {
 }
 func sampleField(_ field: UInt64, _ payload: [UInt8]) -> [UInt8] {
     sampleVarint((field << 3) | 2) + sampleVarint(UInt64(payload.count)) + payload
+}
+func sampleVarintField(_ field: UInt64, _ value: UInt64) -> [UInt8] {
+    sampleVarint((field << 3) | 0) + sampleVarint(value)
+}
+func sampleFixed32(_ value: Float) -> [UInt8] {
+    withUnsafeBytes(of: value.bitPattern.littleEndian) { Array($0) }
+}
+/// Builds a `GetUsageInfoResponse`: user_tier in field 2 + repeated usage in
+/// field 3, each usage carrying budget_pool_type and a gxu submessage.
+func geminiUsageFixture(
+    tier: UInt64,
+    pools: [(type: UInt64, pctUsed: Float, seconds: UInt64, title: String)]
+) -> Data {
+    var body = sampleVarintField(2, tier)
+    for pool in pools {
+        let timestamp = sampleVarintField(1, pool.seconds) + sampleVarintField(2, 29_036_000)
+        var gxu = sampleField(1, timestamp)
+        gxu += sampleVarint((2 << 3) | 5) + sampleFixed32(pool.pctUsed)
+        gxu += sampleField(3, Array(pool.title.utf8))
+        let usage = sampleVarintField(1, pool.type) + sampleField(2, gxu)
+        body += sampleField(3, usage)
+    }
+    return Data(body)
 }
 
 let sampleKey = Data(repeating: 0x5c, count: 32)

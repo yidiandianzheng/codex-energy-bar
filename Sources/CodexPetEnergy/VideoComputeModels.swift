@@ -4,9 +4,18 @@ import Foundation
 // 本文件只用 Foundation，方便 scripts/test-video-compute.sh 用 swiftc 单独编译做 fixture 测试。
 // 视频平台不进入 BalanceProvider.allCases、编程账户余量、换号建议或 Mini 紧凑栏布局。
 
-enum VideoPlatformKind: String, Equatable {
+enum VideoPlatformKind: String, Equatable, CaseIterable {
     case libtv
     case xiaoyunque
+    case xinpianchang
+
+    var officialURL: URL {
+        switch self {
+        case .libtv: URL(string: "https://www.liblib.tv/")!
+        case .xiaoyunque: URL(string: "https://www.xiaoyunque.com/home")!
+        case .xinpianchang: URL(string: "https://aigc.xinpianchang.com/")!
+        }
+    }
 }
 
 /// 与 BalanceState 同构的只读状态机：loading / ok / unconfigured / failed / stale。
@@ -55,13 +64,16 @@ struct VideoBalance: Equatable {
     var nextUpdateAt: Date? = nil
     /// true 表示 `nextUpdateAt` 是推断值，UI 必须写「预计更新」并标注推断来源。
     var updateIsEstimated: Bool = false
+    var membershipEndDay: String? = nil
 }
 
 struct VideoPlatformReading: Identifiable, Equatable {
     static let libtvID = "libtv"
     static let xiaoyunqueID = "xiaoyunque"
+    static let xinpianchangID = "xinpianchang"
     static let libtvTitle = "LibTV（LiveTV）"
     static let xiaoyunqueTitle = "小云雀"
+    static let xinpianchangTitle = "新片场 AIGC"
 
     let id: String
     let title: String
@@ -73,6 +85,13 @@ struct VideoPlatformReading: Identifiable, Equatable {
     var message: String? = nil
     var quotes: [VideoModelQuote] = []
     var note: String? = nil
+    /// 仅指本次运行期间此平台成功读取余额的时间。
+    var lastSuccessAt: Date? = nil
+    var hasPartialFailure = false
+
+    var needsRecovery: Bool {
+        state.message != nil || hasPartialFailure || (state.isUsable && quotes.contains { !$0.hasRate })
+    }
 
     func withState(_ state: VideoComputeState) -> Self {
         var copy = self
@@ -80,7 +99,15 @@ struct VideoPlatformReading: Identifiable, Equatable {
         return copy
     }
 
+    /// 仅成功读取且尚未到期的余额用于实时提醒和预算。
+    func currentPoints(at now: Date = Date()) -> Double? {
+        guard state.isUsable, let points = balance?.points, points.isFinite, points >= 0,
+              balance?.expiresAt.map({ $0 > now }) != false else { return nil }
+        return points
+    }
+
     var pointsText: String { VideoComputeText.points(balance?.points) }
+    var balanceUnit: String { kind == .xinpianchang ? "创作币" : "积分" }
     var expiresText: String { VideoComputeText.expires(balance?.expiresAt) }
     var updateText: String { VideoComputeText.update(balance?.nextUpdateAt) }
 
@@ -91,6 +118,7 @@ struct VideoPlatformReading: Identifiable, Equatable {
         switch kind {
         case .libtv: "LibTV"
         case .xiaoyunque: "小云雀"
+        case .xinpianchang: "新片场"
         }
     }
 
@@ -100,9 +128,27 @@ struct VideoPlatformReading: Identifiable, Equatable {
         switch state {
         case .loading: "…"
         case .failed: "失败"
-        case .unconfigured: "未配"
+        case .unconfigured: "没充值"
         case .ok, .stale: VideoComputeText.points(balance?.points)
         }
+    }
+
+    /// 仅显示已读取的时间。LibTV 会员有效期的来源精度为日。
+    var railDateLines: [String] {
+        guard kind != .xinpianchang else { return [] }
+        let snapshotBalance = showsData ? balance : nil
+        let stale = state.name == "stale" ? "旧·" : ""
+        var lines: [String] = []
+        if kind == .libtv, let day = snapshotBalance?.membershipEndDay {
+            lines.append(stale + "会员到期 " + day)
+        }
+        let expiry = snapshotBalance?.expiresAt.map(VideoComputeText.railDate)
+        lines.append(stale + "积分到期 " + (expiry ?? "未取得"))
+        if let update = snapshotBalance?.nextUpdateAt {
+            let label = snapshotBalance?.updateIsEstimated == true ? "预计更新 " : "额度更新 "
+            lines.append(stale + label + VideoComputeText.railDate(update))
+        }
+        return lines
     }
 
     /// 说明文案的明细段，help 与无障碍共用一份，避免两处口径漂移。
@@ -113,7 +159,8 @@ struct VideoPlatformReading: Identifiable, Equatable {
         case .unconfigured(let message): return ["未配置（\(VideoComputeText.sanitize(message))）"]
         case .failed(let message): return ["读取失败（\(VideoComputeText.sanitize(message))）"]
         case .ok, .stale:
-            var parts = ["当前积分 \(VideoComputeText.points(balance?.points))"]
+            var parts = ["当前\(balanceUnit) \(pointsText)"]
+            if let day = balance?.membershipEndDay { parts.append("会员到期 " + day) }
             if let expiresAt = balance?.expiresAt {
                 parts.append("到期 \(VideoComputeText.dateTime(expiresAt))")
             }
@@ -142,7 +189,9 @@ struct VideoPlatformReading: Identifiable, Equatable {
 
     static var loading: [VideoPlatformReading] {
         [VideoPlatformReading(id: libtvID, title: libtvTitle, kind: .libtv, state: .loading),
-         VideoPlatformReading(id: xiaoyunqueID, title: xiaoyunqueTitle, kind: .xiaoyunque, state: .loading)]
+         VideoPlatformReading(id: xiaoyunqueID, title: xiaoyunqueTitle, kind: .xiaoyunque, state: .loading),
+         VideoPlatformReading(id: xinpianchangID, title: xinpianchangTitle,
+                              kind: .xinpianchang, state: .loading)]
     }
 }
 
@@ -159,6 +208,7 @@ struct VideoComputeSnapshot: Equatable {
 
     var libtv: VideoPlatformReading? { platform(VideoPlatformReading.libtvID) }
     var xiaoyunque: VideoPlatformReading? { platform(VideoPlatformReading.xiaoyunqueID) }
+    var xinpianchang: VideoPlatformReading? { platform(VideoPlatformReading.xinpianchangID) }
 
     /// rail 的视频平台行：快照里还没有平台时退回 loading 占位，
     /// 让窗口高度与内容在首帧就一致，不会出现「有窗口没内容」的空行。
@@ -179,7 +229,10 @@ struct VideoModelQuote: Identifiable, Equatable {
     /// 单个试算失败时保留该项，只把原因挂在行内，不拖垮整个平台。
     var failureReason: String? = nil
 
-    var hasRate: Bool { pointsPerSecond != nil }
+    /// 仅在这一档收到有效官方报价时记录本机采集时间。
+    var quotedAt: Date? = nil
+
+    var hasRate: Bool { pointsPerSecond.map { $0.isFinite && $0 > 0 } == true }
     var rateText: String { VideoComputeText.rate(pointsPerSecond) }
     var minutesText: String { VideoComputeText.minutes(minutesRemaining) }
     /// 失败原因由各平台构造器写死（LibTV「试算失败」、小云雀「价目读取失败」），这里只兜底。
@@ -199,6 +252,7 @@ struct VideoQuoteDefinition: Equatable, Identifiable {
     /// 官方点名给这一行自己的资源 id（例如 draft 档带 `_draft_` 后缀）。
     /// 这些 id 可以按裸 id 取价；查询用的 `resourceID` 不行——同一资源常装着别的档位价。
     var ownResourceIDs: [String] = []
+    var quotesWithSoundControl: Bool = true
 
     /// 在小云雀返回的价目表里查找本项。候选键由 `XiaoyunqueParsing.priceKeys` 给出，
     /// 顺序即精确度；匹配不到就是 nil，由行内显示「价目读取失败」，绝不拿别的权益的价凑数。
@@ -218,7 +272,7 @@ enum VideoQuoteCatalog {
 
     static let libtvSeedance480p = VideoQuoteDefinition(id: "libtv-seedance-2.5-480p",
                                                         modelID: "star-video2.5-draft",
-                                                        title: "Seedance 2.5 480P",
+                                                        title: "Seedance 2.5 样片 480P",
                                                         resolution: "480p")
     static let libtvWan480p = VideoQuoteDefinition(id: "libtv-wan-3.0-480p",
                                                    modelID: "wanx3.0",
@@ -260,9 +314,42 @@ enum VideoQuoteCatalog {
         resolution: "1080P",
         resourceID: "cc_biz_video_agent_wan3_1080p")
 
-    static let libtv: [VideoQuoteDefinition] = [libtvSeedance480p, libtvWan480p, libtvWan720p, libtvWan1080p]
-    static let xiaoyunque: [VideoQuoteDefinition] = [xiaoyunqueSeedanceDraft480p, xiaoyunqueWan480p,
-                                                     xiaoyunqueWan720p, xiaoyunqueWan1080p]
+    // 官方 libtv model search -t video 与逐模型 schema 核对的文生视频档。
+    // 仅列支持 16:9、5 秒及明确分辨率的组合。每档金额仍由当次官方试算给出。
+    static let libtv: [VideoQuoteDefinition] = {
+        let tiers: [(key: String, name: String, resolutions: [String], soundControl: Bool)] = [
+            ("star-video2.5-flash", "Seedance 2.5 Flash", ["480p", "720p"], true),
+            ("star-video2.5", "Seedance 2.5", ["480p", "720p", "1080p", "4k"], true),
+            ("magi-2", "MAGI-2", ["1080p"], false),
+            ("kling-v4", "Kling 4.0", ["720p", "1080p", "4k"], false),
+            ("kling-v4-flash", "Kling 4.0 Flash", ["720p"], false),
+            ("wanx3.0-prime", "Wan 3.0 Prime", ["480P", "720P", "1080P"], true),
+            ("happy-horse-1.1", "Happy Horse 1.1", ["720P", "1080P"], false),
+            ("happy-horse-1", "Happy Horse 1.0", ["720P", "1080P"], false),
+            ("wanx2.7-video", "Wan 2.7", ["720P", "1080P"], false),
+            ("wanxiang-v2-6", "Wan 2.6", ["720P", "1080P"], true),
+            ("midjourney-video", "Style Video", ["480P", "720P"], false),
+            ("wanxiang-plus", "Wan 2.2", ["480P", "720P"], false),
+            ("wanxiang-preview", "Wan 2.5", ["480P", "720P", "1080P"], true),
+            ("pixverse-v5.5", "Pixverse V5.5", ["540P", "720P", "1080P"], true),
+            ("pixverse-v5", "Pixverse V5", ["540P", "720P", "1080P"], false)
+        ]
+        return [libtvSeedance480p, libtvWan480p, libtvWan720p, libtvWan1080p] + tiers.flatMap { tier in
+            tier.resolutions.map { resolution in
+                VideoQuoteDefinition(id: "libtv-\(tier.key)-\(resolution.lowercased())",
+                                     modelID: tier.key, title: "\(tier.name) \(resolution.uppercased())",
+                                     resolution: resolution, quotesWithSoundControl: tier.soundControl)
+            }
+        }
+    }()
+    static let xiaoyunque: [VideoQuoteDefinition] = {
+        let official = ["480p", "720p", "1080p", "4k"].map { resolution in
+            VideoQuoteDefinition(id: "xiaoyunque-seedance-2.5-standard-\(resolution)", modelID: "Seedance_2.5",
+                                 title: "Seedance 2.5 正式 \(resolution.uppercased())", resolution: resolution.uppercased(),
+                                 benefitType: "standard", resourceID: "cc_biz_video_agent_seedance25_\(resolution)")
+        }
+        return [xiaoyunqueSeedanceDraft480p, xiaoyunqueWan480p, xiaoyunqueWan720p, xiaoyunqueWan1080p] + official
+    }()
 }
 
 // MARK: - 文案与脱敏
@@ -271,6 +358,7 @@ enum VideoComputeText {
     static let textLimit = 200
     static let libtvNote = "按官方试算价 5 秒样本折算；不含参考视频/音频等附加消耗；试算不扣积分。"
     static let xiaoyunqueNote = "积分与价目来自小云雀官方只读接口；更新日期按近两月订阅发放推断，仅供参考。"
+    static let xinpianchangNote = "创作币余额来自 Shotlab CLI。官方模型试算需要指定画布，当前未绑定报价画布。"
 
     static func points(_ value: Double?) -> String {
         guard let value, value.isFinite else { return "—" }
@@ -282,7 +370,8 @@ enum VideoComputeText {
         formatter.groupingSize = 3
         formatter.groupingSeparator = ","
         formatter.maximumFractionDigits = abs(value - rounded) < 0.05 ? 0 : 1
-        return formatter.string(from: NSNumber(value: value)) ?? String(format: "%.0f", value)
+        let text = formatter.string(from: NSNumber(value: value)) ?? String(value)
+        return CreditAlert.display(text, amount: value)
     }
 
     static func minutes(_ value: Double?) -> String {
@@ -315,6 +404,10 @@ enum VideoComputeText {
     static func update(_ date: Date?) -> String {
         guard let date else { return "更新日期未知" }
         return stamped(date, format: "yyyy-MM-dd HH:mm:ss")
+    }
+
+    static func railDate(_ date: Date) -> String {
+        stamped(date, format: "yyyy-MM-dd HH:mm")
     }
 
     private static func stamped(_ date: Date, format: String) -> String {
@@ -461,6 +554,7 @@ enum VideoComputePayload {
             "pointsPerSecond": number(quote.pointsPerSecond),
             "sampleDurationSeconds": quote.sampleDurationSeconds,
             "sampleCost": number(quote.sampleCost),
+            "quotedAt": epoch(quote.quotedAt),
             "minutesRemaining": number(quote.minutesRemaining),
             "minutesText": VideoComputeText.minutes(quote.minutesRemaining),
         ]

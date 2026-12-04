@@ -150,10 +150,12 @@ final class XiaoyunqueVideoComputeClient {
     }
 
     private func read(cookie: String, now: Date) -> VideoPlatformReading {
+        let start = ProcessInfo.processInfo.systemUptime
+        let deadline = start + 65
         var failures: [String] = []
 
         var credit: XiaoyunqueCredit?
-        switch post(endpoints.credit, body: Data("{}".utf8), cookie: cookie) {
+        switch post(endpoints.credit, body: Data("{}".utf8), cookie: cookie, deadline: start + 23) {
         case .success(let data):
             credit = XiaoyunqueParsing.credit(from: data)
             if credit == nil {
@@ -164,9 +166,11 @@ final class XiaoyunqueVideoComputeClient {
         }
 
         var prices: [String: Double] = [:]
-        switch post(endpoints.metadata, body: metadataBody, cookie: cookie) {
+        var quotedAt: Date?
+        switch post(endpoints.metadata, body: metadataBody, cookie: cookie, deadline: start + 48) {
         case .success(let data):
             prices = XiaoyunqueParsing.prices(from: data)
+            if !prices.isEmpty { quotedAt = Date() }
             if prices.isEmpty {
                 failures.append(XiaoyunqueParsing.failureReason(from: data) ?? "小云雀价目无法解析")
             }
@@ -174,7 +178,7 @@ final class XiaoyunqueVideoComputeClient {
             failures.append(failure.message)
         }
 
-        let update = estimateUpdate(cookie: cookie, now: now)
+        let update = estimateUpdate(cookie: cookie, now: now, deadline: deadline)
         if let reason = update.failure { failures.append(reason) }
 
         let bonus = [credit?.gift, credit?.purchase].compactMap { $0 }
@@ -184,20 +188,20 @@ final class XiaoyunqueVideoComputeClient {
                                       rates: prices,
                                       update: update.estimate,
                                       now: now,
-                                      failure: failures.first)
+                                      failure: failures.first, quotedAt: quotedAt)
     }
 
     // MARK: - 流水翻页
 
     /// 翻到攒够两笔订阅发放就停；读不到发放记录只让「更新日期未知」，不算失败。
-    private func estimateUpdate(cookie: String, now: Date)
+    private func estimateUpdate(cookie: String, now: Date, deadline: TimeInterval)
         -> (estimate: XiaoyunqueUpdateEstimate?, failure: String?) {
         var collected: [[String: Any]] = []
         var cursor = ""
         for page in 0..<Self.historyPageLimit {
             if page > 0 { Thread.sleep(forTimeInterval: Self.historyPageDelay) }
             let body = historyBody(cursor: cursor)
-            switch post(endpoints.history, body: body, cookie: cookie) {
+            switch post(endpoints.history, body: body, cookie: cookie, deadline: deadline) {
             case .failure(let failure):
                 return (XiaoyunqueParsing.updateEstimate(from: collected, now: now), failure.message)
             case .success(let data):
@@ -256,17 +260,21 @@ final class XiaoyunqueVideoComputeClient {
         }
     }
 
-    private func post(_ url: URL, body: Data?, cookie: String) -> Result<Data, RequestFailure> {
-        var result = attempt(url, body: body, cookie: cookie)
-        if case .failure(let failure) = result, failure.retryable {
+    private func post(_ url: URL, body: Data?, cookie: String, deadline: TimeInterval) -> Result<Data, RequestFailure> {
+        var result = attempt(url, body: body, cookie: cookie, deadline: deadline)
+        if case .failure(let failure) = result, failure.retryable,
+           deadline - ProcessInfo.processInfo.systemUptime > Self.retryBackoff + 2 {
             Thread.sleep(forTimeInterval: Self.retryBackoff)
-            result = attempt(url, body: body, cookie: cookie)
+            result = attempt(url, body: body, cookie: cookie, deadline: deadline)
         }
         return result
     }
 
-    private func attempt(_ url: URL, body: Data?, cookie: String) -> Result<Data, RequestFailure> {
+    private func attempt(_ url: URL, body: Data?, cookie: String, deadline: TimeInterval) -> Result<Data, RequestFailure> {
         guard let body else { return .failure(RequestFailure("小云雀请求构造失败")) }
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 2 else { return .failure(RequestFailure("请求超时")) }
+        let timeout = min(self.timeout, remaining - 2)
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "POST"
         let seconds = Int(Date().timeIntervalSince1970.rounded())

@@ -37,14 +37,6 @@ enum ClientRunningVisibilityContract {
     }
 }
 
-/// 积分类账户：没有百分比。
-func pointsReading(_ id: String, state: BalanceState = .ok) -> BalanceReading {
-    BalanceReading(id: id, title: id, systemImage: "circle",
-                   valueText: "1,200", unitPrefix: nil, unitSuffix: " 积分",
-                   caption: nil, detail: nil, percent: nil, windows: [], state: state,
-                   sourceURL: nil, updatedAt: now)
-}
-
 // ── 1. 三段排序：只有问题态时顺序等于原序 ────────────────────────────────────
 let failedOnly = ["f1", "f2", "f3"].map { percentReading($0, nil, state: .failed("演示：读取失败")) }
 check(EnergyPanelLayout.railOrderedReadings(failedOnly).map(\.id) == ["f1", "f2", "f3"],
@@ -96,20 +88,56 @@ check(!EnergyPanelLayout.railEmphasizesLowBalance(loadingWithPercent)
 check(EnergyPanelLayout.railEmphasizesLowBalance(percentReading("stale5", 5, state: .stale("演示"))),
       "a stale row keeps its last real reading, so 5% is still an alert")
 
-// ── 5. 积分类账户（percent == nil）不进告警组 ────────────────────────────────
-let points = pointsReading("points")
-check(!EnergyPanelLayout.railEmphasizesLowBalance(points),
-      "a credit account without a percent never joins the alert group")
-check(!EnergyPanelLayout.railShowsProblemState(points),
-      "a readable credit account is not a problem state")
-let pointsBehindAlert = EnergyPanelLayout.railOrderedReadings([points, percentReading("alert", 3)]).map(\.id)
-check(pointsBehindAlert == ["alert", "points"],
-      "a credit account must not outrank a real alert: \(pointsBehindAlert)")
+// 积分告警只读结构化余额，辅助百分比不覆盖绝对阈值。
+func credit(_ id: String, amount: Double?, percent: Int? = nil,
+            state: BalanceState = .ok, currency: String? = "credits", suffix: String? = " 积分") -> BalanceReading {
+    BalanceReading(id: id, title: id, systemImage: "circle", valueText: "展示值",
+                   unitPrefix: nil, unitSuffix: suffix, caption: nil, detail: nil, percent: percent,
+                   windows: [], state: state, sourceURL: nil, updatedAt: now, numericValue: amount, currency: currency)
+}
+for id in QuotaSemantics.creditsIDs {
+    check(credit(id, amount: 299.99, percent: 80, currency: nil).hasLowCredits, "299.99 credits: " + id)
+    check(!EnergyPanelLayout.railEmphasizesLowBalance(credit(id, amount: 300, percent: 2)),
+          "300 credits with a low auxiliary percentage: " + id)
+}
+check(CreditAlert.display("300", amount: 299.9999) == "<300", "rounding up may not display a red 300")
+check(CreditAlert.display("300.00", amount: 299.999) == "<300", "decimal precision at the threshold")
+check(CreditAlert.display("299.99", amount: 299.99) == "299.99", "preserve the visible precise amount")
+check(CreditAlert.display("300", amount: 300) == "300", "preserve exact threshold")
+check(CreditAlert.display("300", amount: nil) == "300", "preserve text without raw amount")
+check(CreditAlert.display("不限", amount: nil) == "不限", "preserve descriptive text")
+for invalid: Double? in [nil, -1, .infinity, .nan, 300, 301] {
+    check(!credit("workbuddy", amount: invalid).hasLowCredits, "invalid or sufficient credit amount")
+}
+for state: BalanceState in [.stale("旧读数"), .failed("读取失败"), .unconfigured("未配置"), .loading] {
+    check(!EnergyPanelLayout.railEmphasizesLowBalance(credit("workbuddy", amount: 1, percent: 1, state: state)),
+          "unusable credits must stay neutral")
+}
+var expired = credit("workbuddy", amount: 1)
+expired.updatedAt = now.addingTimeInterval(-3_600)
+check(!expired.hasLowCredits, "expired credit amounts must stay neutral")
+check(credit("new1", amount: 0, currency: "points", suffix: nil).hasLowCredits, "points currency and zero")
+check(credit("new2", amount: 2, currency: nil).hasLowCredits, "explicit credit unit")
+check(!credit("deepseek", amount: 1, currency: "CNY", suffix: nil).hasLowCredits, "cash is not credits")
+check(!credit("new3", amount: 1, currency: "USD", suffix: nil).hasLowCredits, "unknown cash account")
+check(!credit("new4", amount: 1, currency: "percent", suffix: "%").hasLowCredits, "percent is not credits")
+let mixedCredits = [credit("c299", amount: 299), percentReading("p20", 20),
+                    credit("c0", amount: 0), percentReading("p5", 5), credit("c0b", amount: 0),
+                    percentReading("neutral", 31), percentReading("failure", nil, state: .failed("失败"))]
+check(EnergyPanelLayout.railOrderedReadings(mixedCredits).map(\.id) ==
+        ["p5", "p20", "c0", "c0b", "c299", "failure", "neutral"],
+      "alerts sort within each unit, then problems, then other rows")
 
 // ── 6. 排序后的截断：屏高不够时先砍正常行，告警必须留在可见行内 ──────────────
 let tooManyForScreen = [percentReading("ok80", 80), percentReading("ok70", 70),
                         percentReading("failed", nil, state: .failed("演示")),
                         percentReading("ok60", 60), percentReading("alert4", 4)]
+for doubao in [percentReading("doubao", 98), percentReading("doubao", 2), percentReading("doubao", 2, state: .failed("offline"))] {
+    let list = EnergyPanelLayout.railOrderedReadings([doubao, percentReading("normal", 80)])
+    check(list.map(\.id) == ["normal", "doubao"], "Doubao stays last in all states")
+}
+check(EnergyPanelLayout.railEmphasizesLowBalance(percentReading("doubao", 2)), "low Doubao still warns")
+
 let truncatedToTwo = Array(EnergyPanelLayout.railOrderedReadings(tooManyForScreen).prefix(2)).map(\.id)
 check(truncatedToTwo == ["alert4", "failed"],
       "truncating to the screen capacity must keep the alert and the problem row first: \(truncatedToTwo)")
@@ -144,6 +172,40 @@ check(abs(hiddenWithVideo.height - (fixedRailHeight + EnergyPanelLayout.railVide
       "with every account hidden the rail still reserves the video section (\(hiddenWithVideo.height) pt)")
 check(hiddenWithVideo.height > fixedRailHeight,
       "two video rows must keep the rail taller than its fixed part")
+
+// 重置卡随可见 Codex 移动，日期行最多占 20 pt，视频与底栏优先保留。
+let railAccounts = [percentReading("alert", 3), percentReading("codex", 60), percentReading("normal", 40)]
+func checkCardLayout(height: CGFloat, ids: [String], showsCard: Bool, showsAPI: Bool = false) {
+    let content = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2, screenHeight: height)
+    check(content.readings.map(\.id) == ids && content.showsResetCredit == showsCard, "reset credit layout at \(height)")
+    check(content.showsAPIBenefit == showsAPI, "API benefit visibility matches available space")
+    let expected = EnergyPanelLayout.railHeight(rows: ids.count, videoRows: 2) + (showsCard ? 20 : 0) + (showsAPI ? 32 : 0)
+    check(content.size == CGSize(width: 168, height: expected), "rendered rows match the window height")
+}
+checkCardLayout(height: 143, ids: ["alert"], showsCard: false)
+checkCardLayout(height: 169, ids: ["alert", "codex"], showsCard: false)
+checkCardLayout(height: 189, ids: ["alert", "codex"], showsCard: true)
+checkCardLayout(height: 215, ids: ["alert", "codex", "normal"], showsCard: true)
+checkCardLayout(height: 221, ids: ["alert", "codex"], showsCard: true, showsAPI: true)
+checkCardLayout(height: 247, ids: ["alert", "codex", "normal"], showsCard: true, showsAPI: true)
+
+// 固定账户与 API 区，三张按实际张数展开；数量超出可用屏高时只限制视口。
+for (count, height, visibleCards) in [(0, 900, 1), (-1, 900, 1), (1, 900, 1), (3, 900, 3),
+                                      (3, 247, 1), (3, 267, 2), (3, 287, 3), (Int.max, 287, 3)] {
+    let layout = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2,
+        screenHeight: CGFloat(height), resetCreditCount: count)
+    check(layout.resetCreditViewportRows == visibleCards, "credit viewport matches reported count and screen height")
+    check(layout.showsAPIBenefit && layout.readings.count == 3, "extra cards preserve API and account rows")
+    check(layout.size.height == 227 + CGFloat(visibleCards) * 20, "panel includes every visible credit row")
+}
+
+let dated = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 3, screenHeight: 900,
+    resetCreditCount: 3, codexDateCount: 2, videoDateCount: 2)
+let baseline = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 3, screenHeight: 900, resetCreditCount: 3)
+check(dated.codexResetRows == 2 && dated.resetCreditViewportRows == 3, "both quota windows and all three cards fit")
+check(dated.size.height == baseline.size.height + 4 * EnergyPanelLayout.railDateHeight, "window reserves all four date lines")
+let hiddenCodex = EnergyPanelLayout.railContent(readings: [], videoRows: 3, screenHeight: 900, codexDateCount: 2, videoDateCount: 2)
+check(hiddenCodex.codexResetRows == 0, "hidden Codex consumes no quota date rows")
 
 // ── 8. 推荐不能指向被隐藏的账户（Mini 条的硬约束）────────────────────────────
 // 现场：Grok Bot 客户端关掉后 grokbot 被隐藏，而它恰恰是读数最健康的账户。

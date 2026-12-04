@@ -38,7 +38,7 @@
 | `GET /advice` | `recommended`、`headline`、`detail`、`levels`、`headroom`、`constraint`、`waitHint`、`accounts`、`reason` | `advise` |
 | `GET /quota` | `accountCount`、`comparableAccountCount`、`accounts[]`（`metric` = `window`/`balance`/`points`/`unavailable`、`crossAccountComparable`、逐类型明细） | `quota` |
 | `GET /forecast` | `beforeResetCount`、`windows[]`（`windowKey`、真实 `windowLengthSeconds`、`usedPercent`、`resetAt`、`forecast`、`pace`） | `forecast` |
-| `GET /video` | 视频算力：`readOnly`、`schemaVersion: 2`、`platforms[]`（固定 `libtv`、`xiaoyunque` 两项，各给 `state`/`plan`（读到才有）/`balance`/`quotes[]`/`note`；小云雀未登录即 `unconfigured`，不给积分或分钟数，也不带任何账户字段） | `video` |
+| `GET /video` | 视频算力：`readOnly`、`schemaVersion: 2`、`platforms[]`（固定 `libtv`、`xiaoyunque`、`xinpianchang` 三项，各给 `state`/`plan`（读到才有）/`balance`/`quotes[]`/`note`；小云雀未登录或 Shotlab CLI 不可用即 `unconfigured`，不给积分或分钟数，也不带任何账户字段） | `video` |
 | `GET /usage/days?days=30` | `requestedDays`、`dayCount`、`pricingRevision`、`series[]`；`days` 取 1..730，省略默认 30，非整数或越界返回 400 | `days` |
 | `GET /export/usage.json` | 归档正文本体（`Content-Type: application/json; charset=utf-8`），不套 JSON 信封、不写文件；与 `energyctl usage json` **逐字节一致，不截断** | `usage json` |
 | `GET /export/usage.csv` | 归档正文本体（`text/csv; charset=utf-8`，带 UTF-8 BOM 与 CRLF），与 `energyctl usage csv` **逐字节一致，不截断** | `usage csv` |
@@ -50,12 +50,13 @@
 - `points`：积分池账户（Qoder、Trae、WorkBuddy 等）。只给 `amount`/`valueText`/`cycleText`，不参与调度。
 - `unavailable`：读取失败 / 未配置 / 已过期。给原因，不给 0%；不产生预测、不参与建议、不触发告警。
 
-视频算力（`/video`）是独立的只读数据面：LibTV 与小云雀都不进入 `balances`、`creditsIDs`、`headroom` 或 Mini 布局，也不参与「该不该换账户」的判断。
+视频算力（`/video`）是独立的只读数据面：LibTV、小云雀与新片场 AIGC 都不进入 `balances`、`creditsIDs`、`headroom` 或 Mini 布局，也不参与「该不该换账户」的判断。
 
-- LibTV：`balance` 给 `points` / `memberPoints` / `bonusPoints` / `expiresAt` / `nextResetAt`，`quotes[]` 是 5 秒样本试算折算的四档组合，`sampleDurationSeconds` 恒为 5，`sampleCost` 是样本总消耗；`nextUpdateAt` 直接取官方 `nextResetTime`，`updateIsEstimated: false`。分钟数由官方试算接口的实时倍率折算，不写死价格；试算只报价，**不扣积分、不提交生成任务**。
-- 小云雀：登录态来自本机小云雀客户端的 Cookie 库，只读复制副本查询 `host_key` 命中 `jianying.com` 的 `name` / `value` 两列，原库不写回、副本用完即删，请求会话 ephemeral 不落盘。`balance.points` = `vip_credit + gift_credit + purchase_credit`；`quotes[]` 是官方价目接口的每秒积分单价，`sampleDurationSeconds` 恒为 1、`sampleCost` 恒为 `null`（接口没有样本概念）。下次更新没有官方字段，由最近两笔「订阅积分」发放记录 +1 自然月推断，因此 `updateIsEstimated: true`，读端必须按「预计更新」转述。
+- LibTV：`balance` 给 `points` / `memberPoints` / `bonusPoints` / `expiresAt` / `nextResetAt`，`quotes[]` 按模型和规格列出 5 秒样本试算结果，有效报价的 `quotedAt` 为本次取价时间，`sampleDurationSeconds` 恒为 5，`sampleCost` 是样本总消耗；`nextUpdateAt` 直接取官方 `nextResetTime`，`updateIsEstimated: false`。分钟数由官方试算接口的实时倍率折算，不写死价格；试算只报价，**不扣积分、不提交生成任务**。
+- 小云雀：登录态来自本机小云雀客户端的 Cookie 库，只读复制副本查询 `host_key` 命中 `jianying.com` 的 `name` / `value` 两列，原库不写回、副本用完即删，请求会话 ephemeral 不落盘。`balance.points` = `vip_credit + gift_credit + purchase_credit`；`quotes[]` 是官方价目接口的每秒积分单价，有效报价携带独立于余额的 `quotedAt`，`sampleDurationSeconds` 恒为 1、`sampleCost` 恒为 `null`（接口没有样本概念）。下次更新没有官方字段，由最近两笔「订阅积分」发放记录 +1 自然月推断，因此 `updateIsEstimated: true`，读端必须按「预计更新」转述。
+- 新片场 AIGC：只在本机执行 `shotlab credits balance --json`（官方 CLI），`balance.points` 取 `balance_atomic / 10^decimal_places`（缺原子数时退回 `display_amount`），`plan` 是空间名（如「个人空间」）；`quotes[]` 为空，CLI 不提供到期 / 更新日期时这两个字段是 `null`，不猜。CLI 未安装或未登录是 `state: "unconfigured"`；应用不读取、不转发其登录令牌。
 - 缺字段一律是 `null`，缺失只给 `message` / `error` 原因，绝不补 0：未登录是 `state: "unconfigured"`，读取失败是 `failed`，两条路径都不带积分数值。单个价目或试算失败只在该行标原因（LibTV「试算失败」、小云雀「价目读取失败」），不影响其它行与整个平台。
-- 三个接口都只是查询，不调用生成、购买、领取、加速或付费下载；输出中不含 Cookie、token、uid、昵称、头像、邮箱与本机绝对路径，错误文案同样。
+- 查询都只是只读请求，不调用生成、购买、领取、加速或付费下载；输出中不含 Cookie、token、uid、昵称、头像、邮箱与本机绝对路径，错误文案同样。
 
 `/advice` 的 `reason` 是机器可读字段：`ok` / `no-readings`（还没采过样）/ `readings-unavailable`（全部失败或未配置）/ `readings-stale`（读数都过期了）/ `no-recommendation`（有可用数据但没有该切的账户）。
 
@@ -143,5 +144,5 @@ zsh scripts/test-mcp.sh
 1. 先 `get_advice`（或 `GET /advice`）拿结论，再用 `get_quota` / `get_forecast` 看它引用的具体窗口；`reason` 字段告诉你能不能据此做决定。
 2. 把「余额」和「积分」当作不可比的信息：只有 `crossAccountComparable: true` 的账户才参与「建议改用 X」；短时窗口（如 5 小时）耗尽只会给「等重置」提示（`waitHint`、`constraint.allowsCrossAccountSwitch == false`），不是换账户的信号。
 3. 数据是采样快照，不是实时流。看 `generatedAt` 和各账户的 `fresh`，`false` 时先去开算力环刷一次，再回来读。
-4. 视频算力是独立模块：查 LibTV 与小云雀的积分、可生成分钟数与更新倒计时用 `get_video_compute`（或 `GET /video`、`energyctl video`）。小云雀的 `updateIsEstimated: true` 表示「按近两月发放推断」的预计日期，转述时要写「预计更新」；`unconfigured` / `failed` 时按原样转述原因，不要自己补余额或分钟数。
+4. 视频算力是独立模块：查 LibTV、小云雀与新片场 AIGC 的积分、可生成分钟数与更新倒计时用 `get_video_compute`（或 `GET /video`、`energyctl video`）。小云雀的 `updateIsEstimated: true` 表示「按近两月发放推断」的预计日期，转述时要写「预计更新」；新片场只有从 Shotlab CLI 读到的创作币余额与空间名，没有到期 / 更新日期；`unconfigured` / `failed` 时按原样转述原因，不要自己补余额或分钟数。
 5. 接口不提供任何写操作。要改窗口、尺寸、待命、专注计时，用 `energyctl` 的对应命令，或在应用里操作。

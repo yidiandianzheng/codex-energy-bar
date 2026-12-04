@@ -6,6 +6,19 @@ import Foundation
         let now = ISO8601DateFormatter().date(from: "2026-10-23T04:00:00Z")!
         expect(EnergyLogic.shortResetText(until: now.addingTimeInterval(59), now: now) == "约1分钟", "sub-hour recovery never reads zero hours")
         expect(EnergyLogic.shortResetText(until: now.addingTimeInterval(-1), now: now) == "恢复待确认", "past reset does not promise recovery")
+        var video = VideoPlatformReading.loading[1]
+        expect(UpgradeSourceCheck.result(nil).hasPrefix("待判定"), "missing platform is unknown")
+        expect(UpgradeSourceCheck.result(video).hasPrefix("待判定"), "loading is unknown")
+        video.state = .ok
+        expect(UpgradeSourceCheck.result(video).hasPrefix("待判定"), "success requires a balance")
+        video.balance = VideoBalance(points: 0)
+        expect(UpgradeSourceCheck.result(video).hasPrefix("已读"), "zero is a valid balance")
+        video.state = .stale("读取超时")
+        expect(UpgradeSourceCheck.result(video) == "读取失败 · 读取超时", "retained balance cannot pass a retest")
+        video.state = .failed("token=fixture")
+        expect(!UpgradeSourceCheck.result(video).contains("fixture"), "error text is sanitized")
+        video.state = .unconfigured("尚未登录")
+        expect(UpgradeSourceCheck.result(video).hasPrefix("待判定"), "no credentials means no verifiable result")
         let limits = [QuotaLimitReading(id: "codex-primary", title: "5 小时", remainingPercent: 0, resetsAt: now.addingTimeInterval(1800), windowDurationMins: 300),
                       QuotaLimitReading(id: "codex-secondary", title: "周额度", remainingPercent: 80, resetsAt: now.addingTimeInterval(86400), windowDurationMins: 10080)]
         let exhausted = BalanceReading.codex(limits: limits, now: now)

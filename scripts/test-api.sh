@@ -257,12 +257,12 @@ else
     # 长窗口才是换账户的依据：headroom 引用的窗口必须存在。
     expect_field "$LIVE/advice" "True" "data[\"headroom\"] is None or data[\"headroom\"][\"constrainedWindowKey\"] in [w[\"key\"] for a in data[\"accounts\"] for w in a.get(\"windows\", [])]"
     expect_field "$LIVE/forecast" "True" "all(\"windowLengthSeconds\" in w and \"pace\" in w for w in data[\"windows\"])"
-    # 视频算力：完整只读契约，两个平台固定顺序；小云雀没有可用积分时绝不伪造 0。
+    # 视频算力：三个平台按固定顺序输出，真实零余额有效，失败时不填零。
     expect_field "$LIVE/video" "True" "data[\"ok\"] is True and data[\"readOnly\"] is True and data[\"schemaVersion\"] == 2"
-    expect_field "$LIVE/video" "True" "[p[\"id\"] for p in data[\"platforms\"]] == [\"libtv\",\"xiaoyunque\"]"
+    expect_field "$LIVE/video" "True" "[p[\"id\"] for p in data[\"platforms\"]] == [\"libtv\",\"xiaoyunque\",\"xinpianchang\"]"
     expect_field "$LIVE/video" "True" "all(p[\"state\"] in (\"loading\",\"ok\",\"unconfigured\",\"failed\",\"stale\") and isinstance(p.get(\"quotes\"), list) for p in data[\"platforms\"])"
     expect_field "$LIVE/video" "True" "all(\"localBalance\" not in p and \"running\" not in p for p in data[\"platforms\"])"
-    expect_field "$LIVE/video" "True" "all(isinstance((p.get(\"balance\") or {}).get(\"points\"), (int, float)) and p[\"balance\"][\"points\"] > 0 for p in data[\"platforms\"] if p[\"state\"] == \"ok\")"
+    expect_field "$LIVE/video" "True" "all(isinstance((p.get(\"balance\") or {}).get(\"points\"), (int, float)) and p[\"balance\"][\"points\"] >= 0 for p in data[\"platforms\"] if p[\"state\"] == \"ok\")"
     expect_field "$LIVE/video" "True" "all(p.get(\"balance\") is None or p[\"balance\"].get(\"points\") is None for p in data[\"platforms\"] if p[\"state\"] in (\"loading\",\"unconfigured\",\"failed\"))"
     expect_field "$LIVE/video" "True" "all(all(k in p[\"balance\"] for k in (\"nextUpdateAt\",\"updateText\",\"updateIsEstimated\",\"updateCountdownText\")) for p in data[\"platforms\"] if p.get(\"balance\"))"
     expect_field "$LIVE/video" "True" "all(all(q[\"minutesRemaining\"] is None or q[\"minutesRemaining\"] >= 0 for q in p[\"quotes\"]) for p in data[\"platforms\"])"

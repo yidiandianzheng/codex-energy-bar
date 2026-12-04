@@ -7,6 +7,10 @@ struct MiniLayoutSnapshots {
     @MainActor static func main() throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        if let index = CommandLine.arguments.firstIndex(of: "--reset-card-snapshot") {
+            try renderResetCardRail(to: URL(fileURLWithPath: CommandLine.arguments[index + 1]))
+            return
+        }
         // 竖条契约单独跑：横条列宽那条既有失败（Account column width must stay fixed in full）
         // 与本契约无关，但它用 precondition 直接中止进程，所以留一个只跑 rail 的入口。
         if CommandLine.arguments.contains("--rail-only") {
@@ -200,6 +204,54 @@ struct MiniLayoutSnapshots {
                 }
             }
         }
+    }
+
+    @MainActor static func renderResetCardRail(to destination: URL) throws {
+        let now = Date(timeIntervalSince1970: 1_796_083_200)
+        let codex = BalanceReading.codex(limits: [.init(id: "codex-primary", title: "5 小时",
+            remainingPercent: 85, resetsAt: now.addingTimeInterval(7200), windowDurationMins: 300)], now: now)
+        let credits = [7200, 172800, 432000].map { seconds in
+            RateLimitResetCredit(id: "demo-\(seconds)", resetType: "codexRateLimits", status: "available",
+                grantedAt: now.timeIntervalSince1970 - 3600, expiresAt: now.timeIntervalSince1970 + Double(seconds),
+                title: nil, description: nil)
+        }
+        let summary = RateLimitResetCreditsSummary(availableCount: credits.count, credits: credits)
+        let platforms = [VideoPlatformReading(id: "libtv", title: "LibTV", kind: .libtv, state: .ok,
+            balance: VideoBalance(points: 7500))]
+        let layout = EnergyPanelLayout.railContent(readings: [codex], videoRows: platforms.count, screenHeight: 900, resetCreditCount: summary.availableCount, videoDateCount: platforms.reduce(0) { $0 + $1.railDateLines.count })
+        let root = SideRailView(readings: layout.readings, advice: AIUsageAdvisor.advise(readings: [codex], now: now),
+            resetCreditViewportRows: layout.resetCreditViewportRows, showsAPIBenefit: layout.showsAPIBenefit, resetCredits: summary,
+            now: now, showAccount: { _ in }, pricingSnapshot: PricingEngine.snapshot(at: now, catalog: .builtIn),
+            showsPricing: true, showsFocus: true, videoPlatforms: platforms, videoRows: platforms.count)
+            .frame(width: layout.size.width, height: layout.size.height)
+            .background(Color(nsColor: .windowBackgroundColor))
+        let view = NSHostingView(rootView: root)
+        let frame = CGRect(origin: .zero, size: layout.size)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        view.frame = frame
+        view.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        view.layoutSubtreeIfNeeded()
+        let regions = markers(in: view)
+        let codexRects = regions.filter { $0.target == .account(codex.id) }
+            .map { $0.convert($0.bounds, to: view) }
+        let heights = [EnergyPanelLayout.railRowHeight, EnergyPanelLayout.railAPIBenefitHeight]
+            + Array(repeating: EnergyPanelLayout.railResetCreditHeight, count: 3)
+        precondition(codexRects.count == heights.count)
+        precondition(zip(codexRects.map(\.height).sorted(), heights.sorted()).allSatisfy { abs($0 - $1) < 0.01 })
+        for (index, rect) in codexRects.enumerated() {
+            precondition(codexRects.dropFirst(index + 1).allSatisfy {
+                !rect.insetBy(dx: 0.1, dy: 0.1).intersects($0)
+            })
+        }
+        precondition(regions.allSatisfy { frame.insetBy(dx: -0.5, dy: -0.5).contains($0.convert($0.bounds, to: view)) })
+        let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        try bitmap.representation(using: .png, properties: [:])!.write(to: destination)
+        print("PASS rail snapshot \(layout.size), \(regions.count) hit regions, \(destination.path)")
     }
 
     @MainActor static func markers(in view: NSView) -> [CompactActionRegionView] {
@@ -468,7 +520,9 @@ extension MiniLayoutSnapshots {
                 sourceURL: nil, updatedAt: nil)
         }
         check(stateReading(.failed("演示：读取失败")), "失败", "读取失败")
-        check(stateReading(.unconfigured("演示：尚未配置")), "未配", "未配置")
+        check(stateReading(.unconfigured("演示：尚未配置")), "没充值", "未配置")
+        precondition(railTextWidth("没充值", font: EnergyTypography.Mini.unit) <= EnergyPanelLayout.railValueWidth,
+                     "The three-character status must fit the rail account value column")
         check(stateReading(.loading), "…", "读取中")
 
         // 列宽：账户行的 72 pt 要装下「1,729.7」并留 4 pt 余量，名字列拿剩下的预算。

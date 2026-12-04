@@ -29,15 +29,16 @@ struct BalanceProviderCard: View {
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                if let prefix = reading.unitPrefix, let value = reading.valueText {
-                    Text(prefix).font(EnergyTypography.Detail.body).foregroundStyle(.secondary)
+                if let value = reading.displayValueText {
+                    if let prefix = reading.unitPrefix {
+                        Text(prefix).font(EnergyTypography.Detail.body).foregroundStyle(.secondary)
+                    }
                     Text(value).font(EnergyTypography.Detail.metric)
-                } else if let value = reading.valueText {
-                    Text(value).font(EnergyTypography.Detail.metric)
+                        .foregroundStyle(reading.hasLowCredits ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                 } else {
                     Text("—").font(EnergyTypography.Detail.metric).foregroundStyle(.secondary)
                 }
-                if let suffix = reading.unitSuffix, reading.valueText != nil {
+                if let suffix = reading.unitSuffix, reading.displayValueText != nil {
                     Text(suffix).font(EnergyTypography.Detail.body).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
@@ -115,7 +116,7 @@ struct BalanceProviderCard: View {
     private var accessibilityValue: String {
         switch reading.state {
         case .ok:
-            let value = [reading.unitPrefix, reading.valueText, reading.unitSuffix].compactMap { $0 }.joined()
+            let value = [reading.unitPrefix, reading.displayValueText, reading.unitSuffix].compactMap { $0 }.joined()
             let caption = "\(reading.caption ?? "剩余") \(value)"
             if isRecommended { return "推荐，\(caption)" }
             if level.isWarning { return "\(level.title)，\(caption)" }
@@ -127,7 +128,7 @@ struct BalanceProviderCard: View {
         case .failed(let message):
             return "读取失败，\(message)"
         case .stale(let message):
-            return "旧数据，\(reading.valueText ?? "—")，\(message)"
+            return "旧数据，\(reading.displayValueText ?? "—")，\(message)"
         }
     }
 }

@@ -57,7 +57,7 @@ enum XiaoyunqueParsing {
 
     /// 定义在小云雀价目表里的候选键，按精确度排序。
     /// 声明了权益类型的组合只认「这个权益」的价格：先按资源 + 权益类型（含官方给定的别名资源），
-    /// 再试官方点名给这一行的资源 id，最后才是裸权益类型（全表该权益只有一个价时才挂得上）；
+    /// 再试官方点名给这一行的资源 id；
     /// 绝不退到查询用的裸资源 id——那里可能是别的档位的价。
     /// 没声明权益类型的组合（Wan 三档，各只有一个价）才按资源 id 匹配。
     static func priceKeys(for definition: VideoQuoteDefinition) -> [String] {
@@ -65,8 +65,12 @@ enum XiaoyunqueParsing {
         let all = queried + definition.ownResourceIDs
         guard let benefit = definition.benefitType else { return all }
         var keys = all.map { "\($0)|\(benefit)" }
+        if let resource = definition.resourceID {
+            // 官方接口也把完整资源 ID 作为 benefit_type，严格匹配无参考素材的档位。
+            let exactBenefits = benefit == "standard" ? [resource] : definition.ownResourceIDs
+            keys.append(contentsOf: exactBenefits.map { "\(resource)|\($0)" })
+        }
         keys.append(contentsOf: definition.ownResourceIDs)
-        keys.append(benefit)
         return keys
     }
 
@@ -77,8 +81,7 @@ enum XiaoyunqueParsing {
         guard let root = jsonObject(data), isOK(root), let payload = payload(of: root) else { return [:] }
         let items = [dictionaryArray(in: payload, key: "metadata_list"),
                      dictionaryArray(in: payload, key: "metadataList")].compactMap { $0 }.joined()
-        var prices: [String: Double] = [:]
-        var benefitValues: [String: Set<Double>] = [:]
+        var values: [String: Set<Double>] = [:]
         for item in items {
             let resource = string(in: item, keys: ["resource_id", "resourceId", "id"])
             let strategies = [dictionaryArray(in: item, key: "benefits_pay_strategy"),
@@ -90,19 +93,13 @@ enum XiaoyunqueParsing {
                       price > 0, price.isFinite else { continue }
                 rates.append((string(in: strategy, keys: ["benefit_type", "benefitType"]), price))
             }
+            guard let resource else { continue }
             for (benefit, price) in rates {
-                if let resource, let benefit { prices["\(resource)|\(benefit)"] = price }
-                if let benefit { benefitValues[benefit, default: []].insert(price) }
+                values[resource, default: []].insert(price)
+                if let benefit { values["\(resource)|\(benefit)", default: []].insert(price) }
             }
-            // 一个资源只有一个价格（wan3 三档各一条）时，按资源 id 就能唯一定位。
-            let distinct = Set(rates.map(\.price))
-            if let resource, let only = distinct.first, distinct.count == 1 { prices[resource] = only }
         }
-        for (benefit, values) in benefitValues {
-            guard values.count == 1, let only = values.first else { continue }
-            prices[benefit] = only
-        }
-        return prices
+        return values.compactMapValues { $0.count == 1 ? $0.first : nil }
     }
 
     /// `credit_strategy.credit_pricing_info`；字段可能整体少一层或多一层，逐层兜底找。
@@ -342,7 +339,7 @@ enum XiaoyunqueReading {
 
     static func make(points: Double?, memberPoints: Double?, bonusPoints: Double?,
                      rates: [String: Double], update: XiaoyunqueUpdateEstimate?,
-                     now: Date, failure: String? = nil) -> VideoPlatformReading {
+                     now: Date, failure: String? = nil, quotedAt: Date? = nil) -> VideoPlatformReading {
         let balance = VideoBalance(points: points,
                                    memberPoints: memberPoints,
                                    bonusPoints: bonusPoints,
@@ -364,7 +361,8 @@ enum XiaoyunqueReading {
                                    sampleDurationSeconds: VideoQuoteCatalog.xiaoyunqueSampleDurationSeconds,
                                    sampleCost: nil,
                                    minutesRemaining: minutes,
-                                   failureReason: rate == nil ? failureText : nil)
+                                   failureReason: rate == nil ? failureText : nil,
+                                   quotedAt: rate == nil ? nil : quotedAt)
         }
 
         var notes: [String] = [VideoComputeText.xiaoyunqueNote]
@@ -385,7 +383,8 @@ enum XiaoyunqueReading {
                                     state: state,
                                     balance: balance,
                                     quotes: quotes,
-                                    note: notes.joined(separator: " "))
+                                    note: notes.joined(separator: " "),
+                                    hasPartialFailure: !(failure ?? "").isEmpty)
     }
 
     /// 未登录 / 本机没有小云雀数据：只给原因，不给积分、不给价目、不给日期。

@@ -10,8 +10,12 @@ SWIFT_ARGS=(-swift-version 5 -sdk "${CODEX_PET_ENERGY_SDK:-$(xcrun --show-sdk-pa
 MODULE_CACHE="${CODEX_PET_ENERGY_MODULE_CACHE:-$TEST_DIR/clang}"
 mkdir -p "$MODULE_CACHE"
 swiftc "${SWIFT_ARGS[@]}" -module-cache-path "$MODULE_CACHE" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/CreditAlert.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/VideoComputeModels.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/LibTVVideoComputeClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/XiaoyunqueVideoComputeParsing.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/XinpianchangVideoComputeClient.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/XiaoyunqueVideoComputeClient.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/VideoComputeMonitor.swift" \
   "$TEST_DIR/main.swift" -o "$TEST_DIR/video-compute-tests"
 "$TEST_DIR/video-compute-tests"

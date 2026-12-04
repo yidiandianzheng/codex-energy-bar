@@ -33,8 +33,18 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_DIR/CodexPetEnergy" "$APP_DIR/Contents/MacOS/CodexPetEnergy"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+cp "$ROOT_DIR/Resources/VideoHeatSnapshot.json" "$APP_DIR/Contents/Resources/"
 cp "$ROOT_DIR/Resources/AppLogo.png" "$APP_DIR/Contents/Resources/AppLogo.png"
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
+# 只随包交付当前版本标题下的首组变更条目。维护及现场核查记录保留在仓库。
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DIR/Contents/Info.plist")
+BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Contents/Info.plist")
+awk -v marker="（v$VERSION · 第 $BUILD 版）" '
+    /^## / { if (section) exit; section = index($0, marker) > 0; next }
+    section && /^- / { print substr($0, 3); printed = 1; next }
+    section && (printed || NF) { exit }
+' "$ROOT_DIR/CHANGELOG.md" > "$APP_DIR/Contents/Resources/ReleaseNotes.txt"
+
 # 构建日期写进 App 包，标题栏与「关于」用它显示“构建 2026-10-23”。
 # 源码里的 Info.plist 不写死日期，方便复现构建；需要指定日期时用 CODEX_PET_ENERGY_BUILD_DATE。
 BUILD_DATE="${CODEX_PET_ENERGY_BUILD_DATE:-$(TZ=Asia/Shanghai date +%Y-%m-%d)}"
