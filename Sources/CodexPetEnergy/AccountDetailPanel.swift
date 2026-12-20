@@ -299,6 +299,7 @@ struct AccountDetailPanel: View {
 
     private func isWindowUsageAccount(_ reading: BalanceReading) -> Bool {
         reading.id == "doubao" || reading.id == "gemini" || reading.id == "grokbot"
+            || reading.id == "antigravity"
     }
 
     private func grokRecovery(_ reading: BalanceReading) -> some View {
@@ -359,7 +360,9 @@ struct AccountDetailPanel: View {
         case "doubao": "打开豆包客户端并保持登录后重试。"
         case "gemini": "打开 Gemini 应用并保持登录后重试；首次读取可能需要在系统弹窗中允许钥匙串访问。"
         case "grokbot": "打开 Grok Bot 并保持登录后重试；首次读取需允许“Grok Bot Safe Storage”钥匙串访问。"
+        case "antigravity": "打开 Antigravity 并保持登录后重试；首次读取需在系统弹窗中允许读取「gemini」钥匙串条目。"
         case "deepseek": "在 sources.json 配置 API Key 后重试。"
+        case "openai": "在 ~/.config/codex-energy-bar/sources.json 的 openai.apiKey 填入个人账号 Key（sk-）后重试；项目 Key（sk-proj-）不支持读取余额。"
         default: "检查本机客户端状态后重试。"
         }
     }
@@ -368,6 +371,7 @@ struct AccountDetailPanel: View {
         switch reading.id {
         case "doubao": "使用当前登录态读取豆包官方额度接口，Cookie 不额外落盘。"
         case "deepseek": "按余额计费，没有额度窗口与重置时间。"
+        case "openai": "读取 OpenAI API 平台余额（含赠额）：用个人账号 API Key 调网页控制台同款余额接口；接口未文档化，可能随时失效，届时可继续在 Codex 页手动登记「API 订阅权益」。Key 只保存在本机，只随请求发往 api.openai.com。"
         case "workbuddy": "需要 WorkBuddy 客户端保持运行；不读取或保存其 token。"
         case "workbuddyintl": "需要 WorkBuddy AI 客户端保持运行；通过其本机 IPC 只读查询积分，不读取或保存 token。"
         case "dumate": "读取百度搭子客户端本机登录态后查询官方积分接口；Cookie 只在内存中解密使用，不落盘、不外传。"
@@ -376,6 +380,7 @@ struct AccountDetailPanel: View {
         case "trae": "读取 Trae CN 本机登录态后查询官方积分用量；token 只在内存中解密使用，不落盘、不外传。"
         case "gemini": "读取 Gemini 应用本机登录态后查询官方用量窗口；refresh token 只在内存中解密使用，不落盘、不外传。"
         case "grokbot": "读取 Grok Bot 当前活动账户并查询其官方额度接口；与同账户 Cursor 共用的额度以服务端为准。登录 token 只在内存中使用。"
+        case "antigravity": "读取 Antigravity 本机登录态后查询它的官方额度接口（5 小时 + 每周两个窗口）；access token 只在内存中刷新使用，不写回钥匙串、不外传。"
         default: reading.id == BalanceReading.codexID
             ? "来自本机 Codex 账户额度，与本地 Token 独立计量。"
             : "只读本机账户数据。"

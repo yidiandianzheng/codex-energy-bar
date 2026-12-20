@@ -525,6 +525,57 @@ check(grokBot.windows.count == 1, "grok bot hides the API window when nothing wa
 let cursorBroken = CursorUsageParser.reading(usage: Data(#"{"planUsage":{}}"#.utf8), profile: nil)
 if case .unconfigured = cursorBroken.state {} else { failures.append("cursor payload without usage must be unconfigured") }
 
+// ── OpenAI API 余额（credit_grants，未文档化接口）────────────────────────
+let openAICreditJSON = #"""
+{"object":"credit_summary","total_granted":18.0,"total_used":7.25,"total_available":10.75,
+ "grants":{"object":"list","data":[
+   {"object":"credit.grant","id":"g1","grant_amount":10.0,"used_amount":4.5,"created_at":1790000000,"expires_at":1802400000},
+   {"object":"credit.grant","id":"g2","grant_amount":8.0,"used_amount":2.75,"created_at":1795000000,"expires_at":1798700000},
+   {"object":"credit.grant","id":"g3","grant_amount":3.0,"used_amount":3.0,"created_at":1700000000,"expires_at":1700500000}
+ ]}}
+"""#
+let openAIReading = OpenAICreditParser.reading(from: Data(openAICreditJSON.utf8), now: Date(timeIntervalSince1970: 1796000000))
+check(openAIReading.id == "openai" && openAIReading.title == "OpenAI API", "openai reading keeps its own account id")
+check(openAIReading.state == .ok, "openai credit_grants fixture decodes as ok")
+check(openAIReading.valueText == "10.75" && openAIReading.unitPrefix == "US$", "openai shows USD balance with US$ prefix")
+check(openAIReading.numericValue == 10.75 && openAIReading.currency == "USD", "openai keeps raw numeric USD value")
+check(openAIReading.percent == nil && openAIReading.windows.isEmpty, "openai balance is cash, not a percent window")
+check(openAIReading.detail?.contains("总额 US$18.00") == true && openAIReading.detail?.contains("已用 US$7.25") == true,
+      "openai detail lists granted and used totals")
+check(openAIReading.detail?.contains("最近到期 2026-12-31") == true, "openai picks the nearest unexpired grant")
+check(openAIReading.detail?.contains("2027-02-12") == false, "openai does not surface farther grant dates")
+check(openAIReading.detail?.contains("2023-") == false, "expired grants are ignored")
+
+// 字符串数值同样接受（接口历史上两种都有）
+let openAIStringNumbers = OpenAICreditParser.reading(from: Data(#"{"total_available":"0.5","total_granted":"1"}"#.utf8),
+                                                     now: Date(timeIntervalSince1970: 1796000000))
+check(openAIStringNumbers.state == .ok && openAIStringNumbers.valueText == "0.50", "openai accepts string amounts")
+check(openAIStringNumbers.detail == "总额 US$1.00", "openai omits missing used/expiry cleanly")
+let openAIExpiredOnly = OpenAICreditParser.reading(from: Data(#"{"total_available":2,"grants":{"data":[{"expires_at":1700500000}]}}"#.utf8),
+                                                    now: Date(timeIntervalSince1970: 1796000000))
+check(openAIExpiredOnly.detail == nil, "openai detail stays nil when nothing else is known")
+
+let openAIBadPayload = OpenAICreditParser.reading(from: Data(#"{"object":"credit_summary"}"#.utf8))
+if case .failed = openAIBadPayload.state {} else { failures.append("openai payload without total_available must fail") }
+let openAINegative = OpenAICreditParser.reading(from: Data(#"{"total_available":-1}"#.utf8))
+if case .failed = openAINegative.state {} else { failures.append("negative openai balance must fail, never render as 0") }
+
+// HTTP 状态分类：403 是项目 Key 的典型坑，403/401/404 各有可读文案
+func openAIFailureMessage(_ code: Int, _ body: String = "{}") -> String? {
+    let reading = OpenAICreditParser.reading(statusCode: code, data: Data(body.utf8))
+    if case .failed(let message) = reading.state { return message }
+    return nil
+}
+check(openAIFailureMessage(403)?.contains("sk-proj-") == true, "openai 403 explains project keys lack billing access")
+check(openAIFailureMessage(401)?.contains("无效") == true, "openai 401 names an invalid key")
+check(openAIFailureMessage(404)?.contains("手动登记") == true, "openai 404 points back to the manual benefit card")
+check(openAIFailureMessage(500)?.contains("HTTP 500") == true, "openai unexpected status keeps the code")
+let openAI200WithError = OpenAICreditParser.reading(statusCode: 200,
+    data: Data(#"{"error":{"message":"Incorrect API key provided: sk-xxxx"}}"#.utf8))
+if case .failed(let message) = openAI200WithError.state {
+    check(message.contains("接口报错") && !message.contains("sk-xxxx"), "openai error body is summarized without echoing the key")
+} else { failures.append("openai 200 with an error body must fail") }
+
 if failures.isEmpty {
     print("Balance parsing tests passed")
 } else {

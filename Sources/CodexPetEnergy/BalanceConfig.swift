@@ -9,6 +9,9 @@ import Foundation
 /// ZCode、Grok Bot 读自己的客户端登录状态。
 struct BalanceConfig: Equatable {
     var deepSeekAPIKey: String?
+    /// OpenAI 平台余额（`credit_grants`）读取用；个人账号 Key（sk-），
+    /// 项目 Key（sk-proj-）无 billing 权限。可选：未配置时该账户按未配置处理。
+    var openaiAPIKey: String?
     var doubaoCookie: String?
     var doubaoProductLine: String?
     var geminiEnabled: Bool
@@ -20,12 +23,17 @@ struct BalanceConfig: Equatable {
     var traeEnabled: Bool
     var zcodeEnabled: Bool
     var grokBotEnabled: Bool
+    var antigravityEnabled: Bool
+    /// Antigravity 桌面端的 OAuth 客户端密钥。它随第三方 App 公开分发，但密钥
+    /// 扫描仍会拦截公开仓库推送，所以只从本机配置或环境变量读取，不进仓库。
+    var antigravityClientSecret: String?
 
-    static let empty = BalanceConfig(deepSeekAPIKey: nil, doubaoCookie: nil, doubaoProductLine: nil,
+    static let empty = BalanceConfig(deepSeekAPIKey: nil, openaiAPIKey: nil, doubaoCookie: nil, doubaoProductLine: nil,
                                      geminiEnabled: true, workBuddyEnabled: true, workBuddyIntlEnabled: true,
                                      duMateEnabled: true, qwenWorkEnabled: true,
                                      qoderEnabled: true, traeEnabled: true,
-                                     zcodeEnabled: true, grokBotEnabled: true)
+                                     zcodeEnabled: true, grokBotEnabled: true,
+                                     antigravityEnabled: true, antigravityClientSecret: nil)
 
     static var directoryURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -44,6 +52,11 @@ struct BalanceConfig: Equatable {
                let key = (deepseek["apiKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !key.isEmpty {
                 config.deepSeekAPIKey = key
+            }
+            if let openai = object["openai"] as? [String: Any],
+               let key = (openai["apiKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !key.isEmpty {
+                config.openaiAPIKey = key
             }
             if let doubao = object["doubao"] as? [String: Any] {
                 if let cookie = (doubao["cookie"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !cookie.isEmpty {
@@ -89,11 +102,40 @@ struct BalanceConfig: Equatable {
                let enabled = grokbot["enabled"] as? Bool {
                 config.grokBotEnabled = enabled
             }
+            if let antigravity = object["antigravity"] as? [String: Any] {
+                if let enabled = antigravity["enabled"] as? Bool {
+                    config.antigravityEnabled = enabled
+                }
+                if let secret = (antigravity["oauthClientSecret"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty {
+                    config.antigravityClientSecret = secret
+                }
+            }
+        }
+        if config.antigravityClientSecret == nil {
+            config.antigravityClientSecret = ProcessInfo.processInfo.environment["ANTIGRAVITY_OAUTH_CLIENT_SECRET"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .flatMap { $0.isEmpty ? nil : $0 }
         }
         if config.deepSeekAPIKey == nil {
             config.deepSeekAPIKey = discoverDeepSeekKey()
         }
+        if config.openaiAPIKey == nil {
+            config.openaiAPIKey = discoverOpenAIKey()
+        }
         return config
+    }
+
+    /// OpenAI API Key：优先 `sources.json` 的 `openai.apiKey`（由 load 处理），
+    /// 其次环境变量 `OPENAI_API_KEY`。不从其它文件猜，避免把第三方代理 key
+    /// 误当成 OpenAI 官方 Key。GUI 应用通常不继承 shell 环境变量，所以
+    /// 主要配置入口仍是 `sources.json`。
+    static func discoverOpenAIKey() -> String? {
+        if let env = ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return env
+        }
+        return nil
     }
 
     /// DeepSeek key discovery, in priority order:
@@ -131,6 +173,7 @@ struct BalanceConfig: Equatable {
                 {
                   "_comment": "算力环额外账户配置。只保存在本机，权限 0600。",
                   "deepseek": { "apiKey": "" },
+                  "openai": { "apiKey": "" },
                   "doubao": { "cookie": "", "productLine": "" },
                   "gemini": { "enabled": true },
                   "workbuddy": { "enabled": true },
@@ -140,7 +183,8 @@ struct BalanceConfig: Equatable {
                   "qoder": { "enabled": true },
                   "trae": { "enabled": true },
                   "zcode": { "enabled": true },
-                  "grokbot": { "enabled": true }
+                  "grokbot": { "enabled": true },
+                  "antigravity": { "enabled": true, "oauthClientSecret": "" }
                 }
                 """
                 try template.write(to: fileURL, atomically: true, encoding: .utf8)

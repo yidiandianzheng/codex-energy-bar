@@ -111,6 +111,8 @@ enum BalanceProvider: String, CaseIterable, Identifiable {
     case trae
     case zcode
     case grokbot
+    case antigravity
+    case openai
 
     var id: String { rawValue }
 
@@ -127,6 +129,8 @@ enum BalanceProvider: String, CaseIterable, Identifiable {
         case .trae: "Trae CN"
         case .zcode: "ZCode"
         case .grokbot: "Grok Bot"
+        case .antigravity: "Antigravity"
+        case .openai: "OpenAI API"
         }
     }
 
@@ -143,6 +147,8 @@ enum BalanceProvider: String, CaseIterable, Identifiable {
         case .trae: "chevron.left.forwardslash.chevron.right"
         case .zcode: "chevron.left.slash.chevron.right"
         case .grokbot: "cursorarrow.rays"
+        case .antigravity: "atom"
+        case .openai: "creditcard"
         }
     }
 
@@ -159,6 +165,8 @@ enum BalanceProvider: String, CaseIterable, Identifiable {
         case .trae: URL(string: "https://www.trae.cn/")
         case .zcode: URL(string: "https://zcode.z.ai/")
         case .grokbot: URL(string: "https://cursor.com/dashboard/spending")
+        case .antigravity: URL(string: "https://antigravity.google")
+        case .openai: URL(string: "https://platform.openai.com/settings/organization/billing/credit-grants")
         }
     }
 

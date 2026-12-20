@@ -7,6 +7,12 @@ struct APIBenefitSnapshot: Codable {
         try? JSONDecoder().decode(Self.self, from: data)
     }
 
+    /// 竖条排版用：没登记（键不存在或已清空）就是 nil，不显示 API 行。
+    static func stored(in defaults: UserDefaults = .standard) -> Self? {
+        guard let data = defaults.data(forKey: storageKey) else { return nil }
+        return load(from: data)
+    }
+
     let organization: String
     let monthlyUSD: Decimal
     let remainingUSD: Decimal?

@@ -98,6 +98,7 @@ enum AccountRanking {
         "doubao": 70,
         "trae": 70,
         "dumate": 8,
+        "openai": 82,
     ]
 
     /// 未标定账户的能力初值：中游，保证排序不把它误沉底。

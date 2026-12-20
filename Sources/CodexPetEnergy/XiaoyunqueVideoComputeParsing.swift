@@ -35,10 +35,22 @@ struct XiaoyunqueUpdateEstimate: Equatable {
 }
 
 enum XiaoyunqueParsing {
+    static func personalBalance(from data: Data) -> Double? {
+        struct Response: Decodable { let total_remain_amount: Double }
+        struct StringResponse: Decodable { let total_remain_amount: String }
+        let decoder = JSONDecoder()
+        let amount = (try? decoder.decode(Response.self, from: data))?.total_remain_amount
+            ?? (try? decoder.decode(StringResponse.self, from: data)).flatMap { Double($0.total_remain_amount) }
+        guard let amount, amount.isFinite, amount >= 0 else { return nil }
+        return amount
+    }
+
     /// ret / code 为 0（字符串或数字）才算成功。
     static let successCodes: Set<String> = ["0"]
     /// 1014 是限流，给「服务忙」而不是「登录失效」。
     static let busyCode = 1_014
+    /// 1015 是本机实测到的会话失效码（Cookie / 签名过期后返回）。
+    static let loginExpiredCode = 1_015
 
     // MARK: - 积分余额
 
@@ -180,7 +192,7 @@ enum XiaoyunqueParsing {
 
     // MARK: - 接口结论
 
-    /// 上游返回的非成功码转成机器可读原因；1014 单独给「服务忙」。
+    /// 上游返回的非成功码转成机器可读原因；1014 单独给「服务忙」，1015 实测为登录会话失效。
     static func failureReason(from data: Data) -> String? {
         guard let root = jsonObject(data) else { return "小云雀接口返回异常" }
         guard let code = replyCode(of: root) else {
@@ -189,6 +201,9 @@ enum XiaoyunqueParsing {
         }
         guard code != 0 else { return nil }
         if code == busyCode { return "小云雀服务忙，请稍后重试" }
+        if code == loginExpiredCode {
+            return "小云雀会话校验未通过（ret=1015），请先在小云雀客户端打开工作台后重试；仍失败可重新登录小云雀"
+        }
         return "小云雀接口返回异常（ret=\(code)）"
     }
 

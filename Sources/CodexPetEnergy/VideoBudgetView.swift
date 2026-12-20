@@ -110,6 +110,11 @@ struct VideoBudgetView: View {
                 if heat.failed { Text(heat.snapshot == nil ? "· 暂时无法读取" : "· 本次更新失败") }
             }
             .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
+            HStack(spacing: 5) {
+                Link("积分单价交叉核验 · radar.guuguo.top", destination: VideoPlatformReferencePrice.crossCheckURL)
+                Text("· 第三方聚合，每日巡检；调价以官网价目为准")
+            }
+            .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
             ScrollView {
                 LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
                     Section(header: tableHeader) {

@@ -87,6 +87,10 @@ struct VideoComputeCard: View {
                     let estimated = platform.balance?.updateIsEstimated == true
                     VideoDeadlineRow(prefix: estimated ? "预计更新" : "额度更新", date: update,
                                      stale: !platform.state.isUsable, estimated: estimated)
+                } else if let day = platform.balance?.estimatedUpdateDay {
+                    Text("预计更新 " + day + "（按近两月发放推算）")
+                        .font(EnergyTypography.Detail.caption)
+                        .foregroundStyle(.secondary)
                 } else if platform.kind == .xiaoyunque {
                     Text(VideoComputeText.update(nil))
                         .font(EnergyTypography.Detail.caption)

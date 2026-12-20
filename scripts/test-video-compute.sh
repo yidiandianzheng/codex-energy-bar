@@ -14,6 +14,8 @@ swiftc "${SWIFT_ARGS[@]}" -module-cache-path "$MODULE_CACHE" \
   "$ROOT_DIR/Sources/CodexPetEnergy/VideoComputeModels.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/LibTVVideoComputeClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/XiaoyunqueVideoComputeParsing.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/VideoBalanceCommand.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/VideoWebObservation.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/XinpianchangVideoComputeClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/XiaoyunqueVideoComputeClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/VideoComputeMonitor.swift" \

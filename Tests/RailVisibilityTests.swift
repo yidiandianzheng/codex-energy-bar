@@ -28,6 +28,10 @@ enum ClientRunningVisibilityContract {
         where runningBundleIDs.contains(bundleIdentifier) {
             accounts.insert(account)
         }
+        for (account, bundleIdentifiers) in AccountVisibility.additionalClientBundleIdentifiers
+        where bundleIdentifiers.contains(where: runningBundleIDs.contains) {
+            accounts.insert(account)
+        }
         return accounts
     }
 
@@ -190,7 +194,8 @@ checkCardLayout(height: 221, ids: ["alert", "codex"], showsCard: true, showsAPI:
 checkCardLayout(height: 247, ids: ["alert", "codex", "normal"], showsCard: true, showsAPI: true)
 
 // 固定账户与 API 区，三张按实际张数展开；数量超出可用屏高时只限制视口。
-for (count, height, visibleCards) in [(0, 900, 1), (-1, 900, 1), (1, 900, 1), (3, 900, 3),
+// 数量为 0 或未知时不显示重置卡行，也不占高度。
+for (count, height, visibleCards) in [(0, 900, 0), (-1, 900, 0), (1, 900, 1), (3, 900, 3),
                                       (3, 247, 1), (3, 267, 2), (3, 287, 3), (Int.max, 287, 3)] {
     let layout = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2,
         screenHeight: CGFloat(height), resetCreditCount: count)
@@ -198,6 +203,17 @@ for (count, height, visibleCards) in [(0, 900, 1), (-1, 900, 1), (1, 900, 1), (3
     check(layout.showsAPIBenefit && layout.readings.count == 3, "extra cards preserve API and account rows")
     check(layout.size.height == 227 + CGFloat(visibleCards) * 20, "panel includes every visible credit row")
 }
+
+// 没登记 API 权益时整行不占位；重置卡为 0 时 API 行仍可紧贴 Codex 显示。
+let apiHidden = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2, screenHeight: 900,
+    resetCreditCount: 3, apiBenefitRegistered: false)
+check(!apiHidden.showsAPIBenefit, "an unregistered API benefit row must not be rendered")
+let apiOnly = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2, screenHeight: 900,
+    resetCreditCount: 0)
+check(!apiOnly.showsResetCredit && apiOnly.showsAPIBenefit,
+      "with no reset cards the API row still shows directly under Codex")
+check(apiOnly.size.height == apiHidden.size.height + EnergyPanelLayout.railAPIBenefitHeight - 3 * EnergyPanelLayout.railResetCreditHeight,
+      "credit rows and the API row keep the window height in sync")
 
 let dated = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 3, screenHeight: 900,
     resetCreditCount: 3, codexDateCount: 2, videoDateCount: 2)
@@ -283,6 +299,90 @@ check(ClientRunningVisibilityContract.visibleAccounts(runningBundleIDs: ["com.an
       "opening Grok Bot.app must be enough to bring grokbot back onto the bar")
 check(ClientRunningVisibilityContract.visibleAccounts(runningBundleIDs: ["com.apple.finder"]).isEmpty,
       "unrelated running apps must not unlock any account")
+
+// ── 11. Antigravity：客户端归属与「额度重置时间」日期行 ───────────────────────
+check(AccountVisibility.clientBundleIdentifiers["antigravity"] == "com.google.antigravity",
+      "antigravity must follow com.google.antigravity (the real bundle id of Antigravity.app)")
+check(ClientRunningVisibilityContract.visibleAccounts(
+        runningBundleIDs: ["local.zheng.antigravity.zhlauncher"]).contains("antigravity"),
+      "the Chinese launcher also unlocks the Antigravity account")
+check(AccountVisibility.hiddenIDs(readings: [BalanceProvider.antigravity.placeholder()],
+                                  runningClients: [], autoHide: true) == ["antigravity"],
+      "a closed Antigravity leaves the compact bar")
+
+func windowReading(_ id: String, percent: Int, windows: [BalanceWindowReading],
+                   state: BalanceState = .ok) -> BalanceReading {
+    BalanceReading(id: id, title: id, systemImage: "circle",
+                   valueText: String(percent), unitPrefix: nil, unitSuffix: "%",
+                   caption: nil, detail: nil, percent: percent, windows: windows, state: state,
+                   sourceURL: nil, updatedAt: now)
+}
+
+let antigravityWindows = [
+    BalanceWindowReading(id: "gemini-5h", title: "5 小时剩余额度", remainingPercent: 97,
+                         resetAt: now.addingTimeInterval(3_600), isPrimary: true, durationMins: 300),
+    BalanceWindowReading(id: "gemini-weekly", title: "每周剩余额度", remainingPercent: 97,
+                         resetAt: now.addingTimeInterval(86_400), durationMins: 10_080),
+]
+let antigravity = windowReading("antigravity", percent: 97, windows: antigravityWindows)
+let withResetRows = EnergyPanelLayout.railContent(readings: [antigravity], videoRows: 0,
+    screenHeight: 400, accountResetRowCounts: ["antigravity": 2])
+check(withResetRows.accountResetRows["antigravity"] == 2,
+      "Antigravity renders both the 5-hour and the weekly reset rows")
+check(withResetRows.size.height == EnergyPanelLayout.railHeight(rows: 1) + 2 * EnergyPanelLayout.railDateHeight,
+      "window height includes the Antigravity reset rows")
+let tightResetRows = EnergyPanelLayout.railContent(readings: [antigravity], videoRows: 0,
+    screenHeight: 91, accountResetRowCounts: ["antigravity": 2])
+check(tightResetRows.accountResetRows["antigravity"] == 1,
+      "a short screen truncates the Antigravity reset rows instead of overflowing")
+
+// ── 12. Codex 行下方的两行预测：只吃剩余高度，不挤掉账户、API 或底栏 ────────
+// `forecastRowCount` 默认 0，旧调用与旧快照的高度公式逐位不变。
+let radarBaseline = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2,
+    screenHeight: 900, resetCreditCount: 3)
+check(radarBaseline.radarForecastRows == 0, "the legacy rail contract keeps zero forecast rows")
+let twoForecastRows = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2,
+    screenHeight: 900, resetCreditCount: 3, forecastRowCount: 2)
+check(twoForecastRows.radarForecastRows == 2, "a tall rail shows both prediction rows")
+check(twoForecastRows.readings.map(\.id) == radarBaseline.readings.map(\.id),
+      "forecast rows never push out an account row")
+check(twoForecastRows.resetCreditViewportRows == radarBaseline.resetCreditViewportRows
+      && twoForecastRows.showsAPIBenefit == radarBaseline.showsAPIBenefit,
+      "forecast rows keep the existing card viewport and API row on a tall rail")
+check(twoForecastRows.size.height == radarBaseline.size.height + 2 * EnergyPanelLayout.railForecastHeight,
+      "window height includes exactly two forecast rows")
+check(twoForecastRows.size.width == 168, "forecast rows do not widen the rail")
+// 263 pt：原有内容 247 pt 之后只剩 16 pt，合成一行；262 pt 时连一行都放不下。
+let singleForecastRow = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2,
+    screenHeight: 263, resetCreditCount: 3, forecastRowCount: 2)
+check(singleForecastRow.radarForecastRows == 1, "a short rail degrades to one combined forecast row")
+check(singleForecastRow.size.height == 263, "the combined row fits without covering the footer")
+let noForecastRoom = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2,
+    screenHeight: 262, resetCreditCount: 3, forecastRowCount: 2)
+check(noForecastRoom.radarForecastRows == 0, "with no vertical room the rail does not overflow")
+check(noForecastRoom.size.height == 247 && noForecastRoom.readings.map(\.id) == ["alert", "codex", "normal"],
+      "an over-tight screen keeps its existing accounts instead of covering the footer")
+let noCodexForecast = EnergyPanelLayout.railContent(readings: [percentReading("alert", 3)], videoRows: 2,
+    screenHeight: 900, forecastRowCount: 2)
+check(noCodexForecast.radarForecastRows == 0, "a rail without Codex leaves no empty prediction slot")
+let cappedForecast = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2,
+    screenHeight: 900, resetCreditCount: 3, forecastRowCount: 5)
+check(cappedForecast.radarForecastRows == 2, "forecast rows cap at two even if more are requested")
+let hiddenForecast = EnergyPanelLayout.railContent(readings: [], videoRows: 2,
+    screenHeight: 900, forecastRowCount: 2)
+check(hiddenForecast.radarForecastRows == 0 && hiddenForecast.size.height == 117,
+      "hiding every account also removes the prediction rows, leaving no hole")
+// 多卡 + 两个 Codex 日期 + 两个视频日期同时在场时，预测行只加自己的 32 pt。
+let denseForecastBaseline = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 3,
+    screenHeight: 900, resetCreditCount: 3, codexDateCount: 2, videoDateCount: 2)
+let denseForecast = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 3,
+    screenHeight: 900, resetCreditCount: 3, codexDateCount: 2, videoDateCount: 2, forecastRowCount: 2)
+check(denseForecast.radarForecastRows == 2 && denseForecast.codexResetRows == 2
+      && denseForecast.resetCreditViewportRows == denseForecastBaseline.resetCreditViewportRows
+      && denseForecast.showsAPIBenefit == denseForecastBaseline.showsAPIBenefit,
+      "two date lines, three cards and two video date lines still leave room for both forecast rows")
+check(denseForecast.size.height == denseForecastBaseline.size.height + 2 * EnergyPanelLayout.railForecastHeight,
+      "a dense rail grows by exactly the two forecast rows")
 
 // ── 报告 ──────────────────────────────────────────────────────────────────
 if failures.isEmpty {

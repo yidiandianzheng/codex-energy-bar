@@ -79,6 +79,7 @@ enum EnergyPanelLayout {
     static let railWidth: CGFloat = 168
     static let railRowHeight: CGFloat = 26
     static let railDragHeight: CGFloat = 9
+    static let railNightWatchHeight: CGFloat = 26
     static let railStatusHeight: CGFloat = 20
     /// 优惠单独一行，固定 20pt；未开启时留空，窗口高度不随开关变化。
     static let railPricingHeight: CGFloat = 20
@@ -130,43 +131,100 @@ enum EnergyPanelLayout {
 
     static let railAPIBenefitHeight: CGFloat = 32
 
+    /// 侧栏 Codex 行下的两行预测（重置预测 / 福利预测）：与额度重置日期行同高，
+    /// 维持「整条竖条只有 26 pt / 16 pt 两种节奏」的既有观感。
+    static let railForecastHeight: CGFloat = railDateHeight
+    static let railForecastMaxRows = 2
+
     struct RailContent {
         let readings: [BalanceReading]
         let codexResetRows: Int
         let resetCreditViewportRows: Int
         var showsResetCredit: Bool { resetCreditViewportRows > 0 }
         let showsAPIBenefit: Bool
+        /// 账户行下方实际排下的额度重置日期行（目前只有 Antigravity：5 小时 + 每周）。
+        let accountResetRows: [String: Int]
+        /// Codex 日期行下实际排下的预测行：2 = 两行，1 = 合成一行双入口，0 = 没有空间。
+        var radarForecastRows: Int = 0
+        var showsNightWatch = false
         let size: CGSize
     }
 
-    static func railContent(readings: [BalanceReading], videoRows: Int, screenHeight: CGFloat, resetCreditCount: Int = 1, codexDateCount: Int = 0, videoDateCount: Int = 0) -> RailContent {
+    /// `resetCreditCount` 为 0（没有可用卡或数量未知）时整段重置卡不占位；
+    /// `apiBenefitRegistered` 为 false（未登记权益）时 API 行也不占位。
+    /// `accountResetRowCounts` 是账户行下方要排的重置日期行数（按账户 id），
+    /// 屏高不够时会截断，窗口高度只按实际排下的行数计算。
+    static func railContent(readings: [BalanceReading], videoRows: Int, screenHeight: CGFloat,
+                            resetCreditCount: Int = 1, apiBenefitRegistered: Bool = true,
+                            codexDateCount: Int = 0, videoDateCount: Int = 0,
+                            accountResetRowCounts: [String: Int] = [:],
+                            forecastRowCount: Int = 0, includeNightWatch: Bool = false) -> RailContent {
         let ordered = railOrderedReadings(readings)
         let videoDatesHeight = CGFloat(videoDateCount) * railDateHeight
-        let capacity = railRowCapacity(screenHeight: screenHeight - videoDatesHeight, videoRows: videoRows)
         let budget = screenHeight - videoDatesHeight - railHeight(rows: 0, videoRows: videoRows)
-        let codexIndex = ordered.firstIndex { $0.id == BalanceReading.codexID }
-        var detailHeight: CGFloat = 0
-        var dateRows = 0
+        var remaining = budget
+        var visible: [BalanceReading] = []
+        var codexDateRows = 0
         var showsReset = false
         var showsAPI = false
-        if let codexIndex {
-            let available = budget - CGFloat(codexIndex + 1) * railRowHeight
-            dateRows = min(codexDateCount, max(0, Int(floor((available - railResetCreditHeight) / railDateHeight))))
-            let availableBelowCodex = available - CGFloat(dateRows) * railDateHeight
-            showsReset = availableBelowCodex >= railResetCreditHeight
-            showsAPI = availableBelowCodex >= railResetCreditHeight + railAPIBenefitHeight
-            detailHeight = CGFloat(dateRows) * railDateHeight + (showsReset ? railResetCreditHeight : 0) + (showsAPI ? railAPIBenefitHeight : 0)
+        var detailHeight: CGFloat = 0
+        var accountResetRows: [String: Int] = [:]
+
+        // 顺序模拟：每排下一个账户行后，再按剩余空间排它自己的日期行。
+        // 这样 Codex 与 Antigravity 的日期行不会互相抢高度，账户数也按实际剩余空间截断。
+        for reading in ordered {
+            guard remaining >= railRowHeight else { break }
+            remaining -= railRowHeight
+            visible.append(reading)
+            if reading.id == BalanceReading.codexID {
+                // Codex 的优先级不变：先给重置卡行留 20pt，再排额度日期行，最后才是 API 行。
+                let availableBelowCodex = remaining
+                codexDateRows = min(codexDateCount,
+                                    max(0, Int(floor((availableBelowCodex - railResetCreditHeight) / railDateHeight))))
+                let afterDates = availableBelowCodex - CGFloat(codexDateRows) * railDateHeight
+                showsReset = resetCreditCount > 0 && afterDates >= railResetCreditHeight
+                showsAPI = apiBenefitRegistered
+                    && afterDates >= (showsReset ? railResetCreditHeight : 0) + railAPIBenefitHeight
+                let codexDetail = CGFloat(codexDateRows) * railDateHeight
+                    + (showsReset ? railResetCreditHeight : 0) + (showsAPI ? railAPIBenefitHeight : 0)
+                detailHeight += codexDetail
+                remaining = afterDates - (showsReset ? railResetCreditHeight : 0) - (showsAPI ? railAPIBenefitHeight : 0)
+            } else if let desired = accountResetRowCounts[reading.id], desired > 0 {
+                let rows = min(desired, max(0, Int(floor(remaining / railDateHeight))))
+                accountResetRows[reading.id] = rows
+                detailHeight += CGFloat(rows) * railDateHeight
+                remaining -= CGFloat(rows) * railDateHeight
+            }
         }
-        let visibleCount = detailHeight > 0 ? Int(floor((budget - detailHeight) / railRowHeight)) : capacity
-        let visible = Array(ordered.prefix(visibleCount))
+
         var size = railSize(rows: visible.count, videoRows: videoRows)
         // 先保留原有账户、API 和视频区域，再用可用屏高展开更多卡。其余卡片在本区滚动。
         size.height += detailHeight + videoDatesHeight
+
+        // 两行预测只吃「原有内容排完后的剩余高度」：这样既不会挤掉账户行，
+        // 也不会遮住底栏。剩余不足一行时宁可不画，避免窗口高过屏幕。
+        var radarForecastRows = 0
+        if forecastRowCount > 0, visible.contains(where: { $0.id == BalanceReading.codexID }) {
+            let desired = min(max(forecastRowCount, 0), railForecastMaxRows)
+            let available = screenHeight - size.height
+            if desired >= 2, available >= 2 * railForecastHeight {
+                radarForecastRows = 2
+            } else if available >= railForecastHeight {
+                radarForecastRows = 1
+            }
+        }
+        size.height += CGFloat(radarForecastRows) * railForecastHeight
+
         let extraCapacity = max(0, Int(floor((screenHeight - size.height) / railResetCreditHeight)))
         let extraRows = showsReset ? min(max(1, resetCreditCount) - 1, extraCapacity) : 0
         size.height += CGFloat(extraRows) * railResetCreditHeight
-        return RailContent(readings: visible, codexResetRows: dateRows, resetCreditViewportRows: (showsReset ? 1 : 0) + extraRows,
-                           showsAPIBenefit: showsAPI, size: size)
+        // 先保留原有读数和预测。短屏仍可从「更多」设置待命。
+        let showsNightWatch = includeNightWatch && size.height + railNightWatchHeight <= screenHeight
+        if showsNightWatch { size.height += railNightWatchHeight }
+        return RailContent(readings: visible, codexResetRows: codexDateRows,
+                           resetCreditViewportRows: (showsReset ? 1 : 0) + extraRows,
+                           showsAPIBenefit: showsAPI, accountResetRows: accountResetRows,
+                           radarForecastRows: radarForecastRows, showsNightWatch: showsNightWatch, size: size)
     }
 
     /// 按可用屏高截断行数，至少保留一行，避免把 12 写死。

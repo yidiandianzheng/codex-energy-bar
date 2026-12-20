@@ -53,10 +53,20 @@ final class EnergyStore: ObservableObject {
         let accounts = compactBalanceReadings
         let codex = accounts.first { $0.id == BalanceReading.codexID }
         let video = railVideoReadings
+        var accountResetRows: [String: Int] = [:]
+        // Antigravity 的 5 小时 / 每周两个窗口各占一行重置时间；读数不新鲜时不占位。
+        if let antigravity = accounts.first(where: { $0.id == BalanceProvider.antigravity.id }),
+           case .ok = antigravity.state {
+            let rows = antigravity.windows.filter { $0.resetAt != nil }.count
+            if rows > 0 { accountResetRows[antigravity.id] = rows }
+        }
         return EnergyPanelLayout.railContent(readings: accounts, videoRows: video.count,
             screenHeight: screenHeight, resetCreditCount: resetCredits?.availableCount ?? 0,
+            apiBenefitRegistered: APIBenefitSnapshot.stored(in: defaults) != nil,
             codexDateCount: codex?.windows.count ?? 0,
-            videoDateCount: video.reduce(0) { $0 + $1.railDateLines.count })
+            videoDateCount: video.reduce(0) { $0 + $1.railDateLines.count },
+            accountResetRowCounts: accountResetRows,
+            forecastRowCount: EnergyPanelLayout.railForecastMaxRows, includeNightWatch: true)
     }
 
     /// 今日用量（本机差值累计，见 DailyUsage.swift）。
@@ -86,6 +96,7 @@ final class EnergyStore: ObservableObject {
     private var autoHideDefaultsObserver: NSObjectProtocol?
 
     /// AI 24小时待命：保持电脑运行，熄屏模式允许显示器休眠；锁屏由系统决定。
+    var showNightWatchModes: (() -> Void)?
     @Published private(set) var nightWatchMode: NightWatchMode = .dark
     private static let nightWatchModeKey = "energy-night-watch-mode"
     @Published private(set) var isNightWatchActive = false
@@ -849,6 +860,9 @@ final class EnergyStore: ObservableObject {
         case .account(let id): cancelNightWatchConfirmation(); selectAccount(id); setMode(.quota)
         case .page(let mode): cancelNightWatchConfirmation(); setMode(mode)
         case .nightWatch: requestNightWatchToggle()
+        case .nightWatchMode:
+            cancelNightWatchConfirmation()
+            showNightWatchModes?()
         case .focus: toggleFocus()
         }
     }

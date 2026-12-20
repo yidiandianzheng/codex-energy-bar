@@ -114,6 +114,18 @@ final class XiaoyunqueVideoComputeClient {
     static let retryBackoff: TimeInterval = 1.5
     static let loginExpiredMessage = "小云雀登录已失效，请重新登录"
 
+    // 直接使用 npm 包附带的官方可执行文件，Finder 启动时无需用户终端的 Node PATH。
+    static var personalCreditTool: URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [home.appendingPathComponent(".local/lib/node_modules/@pippit-dev/cli/bin/pippit-tool-cli"),
+                home.appendingPathComponent(".local/bin/pippit-tool-cli"),
+                URL(fileURLWithPath: "/opt/homebrew/bin/pippit-tool-cli"),
+                URL(fileURLWithPath: "/usr/local/bin/pippit-tool-cli")].first {
+                    FileManager.default.isExecutableFile(atPath: $0.path)
+                }
+    }
+
+    private let creditTool: URL?
     private let cookieDatabaseURL: URL
     private let endpoints: Endpoints
     private let timeout: TimeInterval
@@ -121,7 +133,9 @@ final class XiaoyunqueVideoComputeClient {
 
     init(cookieDatabaseURL: URL = XiaoyunqueCookies.defaultDatabaseURL,
          endpoints: Endpoints = .production,
-         timeout: TimeInterval = 15) {
+         timeout: TimeInterval = 15,
+         creditTool: URL? = XiaoyunqueVideoComputeClient.personalCreditTool) {
+        self.creditTool = creditTool
         self.cookieDatabaseURL = cookieDatabaseURL
         self.endpoints = endpoints
         self.timeout = max(1, timeout)
@@ -141,12 +155,32 @@ final class XiaoyunqueVideoComputeClient {
     func fetch(now: Date = .now) -> VideoPlatformReading {
         switch XiaoyunqueCookies.outcome(from: cookieDatabaseURL) {
         case .missing:
-            return XiaoyunqueReading.unconfigured(XiaoyunqueCookies.notLoggedInMessage)
+            return personalReading(now: now) ?? XiaoyunqueReading.unconfigured(XiaoyunqueCookies.notLoggedInMessage)
         case .unreadable:
-            return XiaoyunqueReading.failed(XiaoyunqueCookies.unreadableMessage)
+            return personalReading(now: now) ?? XiaoyunqueReading.failed(XiaoyunqueCookies.unreadableMessage)
         case .available(let cookie):
             return read(cookie: cookie, now: now)
         }
+    }
+
+    // 只取个人空间总额，不改变 CLI 默认空间，不把桌面端订阅、流水或过期时间拼到另一份余额上。
+    private func personalReading(now: Date, rates: [String: Double] = [:],
+                                 quotedAt: Date? = nil) -> VideoPlatformReading? {
+        guard let creditTool,
+              case .output(let data, _, 0) = VideoBalanceCommand.run(
+                executableURL: creditTool, arguments: ["get-credit-balance", "--team-id", "0"], timeout: 10),
+              let points = XiaoyunqueParsing.personalBalance(from: data) else { return nil }
+        var reading = XiaoyunqueReading.make(points: points, memberPoints: nil, bonusPoints: nil,
+                                             rates: rates, update: nil, now: now, quotedAt: quotedAt)
+        reading.note = "积分来自小云雀官方 CLI 个人空间。积分分项、到期和更新日期未取得。"
+        if creditTool == Self.personalCreditTool, let grants = VideoWebObservation.load()?.xiaoyunque,
+           let key = VideoWebObservation.personalKey(tool: creditTool, kind: .xiaoyunque),
+           let day = grants.nextDay(for: key, now: now) {
+            reading.balance?.estimatedUpdateDay = day
+            reading.balance?.updateIsEstimated = true
+            reading.note = "个人空间积分来自官方 CLI。更新日期按官网最近两次订阅发放推算，实际以到账为准。"
+        }
+        return reading
     }
 
     private func read(cookie: String, now: Date) -> VideoPlatformReading {
@@ -178,6 +212,9 @@ final class XiaoyunqueVideoComputeClient {
             failures.append(failure.message)
         }
 
+        if credit == nil, let fallback = personalReading(now: now, rates: prices, quotedAt: quotedAt) {
+            return fallback
+        }
         let update = estimateUpdate(cookie: cookie, now: now, deadline: deadline)
         if let reason = update.failure { failures.append(reason) }
 

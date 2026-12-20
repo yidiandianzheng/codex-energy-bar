@@ -15,6 +15,8 @@ swiftc "${SWIFT_ARGS[@]}" -module-cache-path "$MODULE_CACHE" \
   "$ROOT_DIR/Sources/CodexPetEnergy/BalanceConfig.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/BalanceMonitor.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/DeepSeekBalanceClient.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/OpenAIBalanceClient.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/AntigravityQuotaClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/GeminiBalanceClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/DoubaoBalanceClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/DuMateBalanceClient.swift" \

@@ -82,9 +82,11 @@ struct CompactPricingButton: View {
     }
 
     private var icon: some View {
+        // Mini 条保持单色：灯只保留形状（实心 / 半实心 / 空心），颜色统一用次要色，
+        // 和账户、视频行的文字层级一致。红绿黄价格灯只留在「省钱灯」页。
         Image(systemName: PricingLightStyle.symbol(for: PricingPeriodCountdown.light(in: snapshot)))
             .font(EnergyTypography.Icon.compact)
-            .foregroundStyle(PricingLightStyle.color(for: PricingPeriodCountdown.light(in: snapshot)))
+            .foregroundStyle(.secondary)
             .accessibilityHidden(true)
     }
 }

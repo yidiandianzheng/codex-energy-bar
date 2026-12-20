@@ -29,10 +29,12 @@ struct EnergyPanelView: View {
                     codexResetRows: rail.codexResetRows,
                     resetCreditViewportRows: rail.resetCreditViewportRows,
                     showsAPIBenefit: rail.showsAPIBenefit,
+                    accountResetRows: rail.accountResetRows,
                     resetCredits: store.resetCredits,
                     now: store.clockNow,
                     showAccount: { store.activate(.account($0)) },
                     radarSnapshot: store.radarSnapshot,
+                    radarForecastRows: rail.radarForecastRows,
                     showsCountdown: store.showsResetCountdown,
                     showRadar: { store.setMode(.radar) },
                     pricingSnapshot: store.pricingSnapshot,
@@ -44,7 +46,13 @@ struct EnergyPanelView: View {
                     toggleFocus: { store.toggleFocus() },
                     videoPlatforms: store.railVideoReadings,
                     videoRows: store.railVideoRows,
-                    showVideo: { store.activate(.page(.balance)) })
+                    showVideo: { store.activate(.page(.balance)) },
+                    nightWatch: rail.showsNightWatch ? RailNightWatchRow(
+                        mode: store.nightWatchMode, isActive: store.isNightWatchActive,
+                        confirmRemaining: store.nightWatchConfirmRemaining,
+                        status: store.nightWatchNoticeText ?? store.nightWatchElapsedText,
+                        chooseMode: { store.activate(.nightWatchMode) },
+                        toggle: { store.activate(.nightWatch) }) : nil)
                     .frame(width: compactBase.width, height: compactBase.height)
                     .onChange(of: rail.size) { _ in railSizeDidChange() }
                     .transition(.opacity)

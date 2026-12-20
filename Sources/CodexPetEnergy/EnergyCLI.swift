@@ -102,6 +102,7 @@ enum EnergyCLI {
       energyctl quota                        只读：每个账户的额度语义（百分比窗口 / 余额 / 积分 / 不可用）
       energyctl forecast                     只读：每个窗口的耗尽预测与使用节奏（按窗口真实长度）
       energyctl video                        只读视频算力：LibTV、小云雀与新片场 AIGC
+      energyctl video --check                只读健康检查：每平台状态 / 上次成功 / 失败原因，任一未成功时退出码 1
       energyctl days [1..730]                只读：每日用量归档，默认 30 天
       energyctl usage json|csv               只读：把归档正文打到 stdout，不写文件
       energyctl show compact|quota|balance|projects|trends|system|pricing|radar|leaderboard|news
@@ -121,6 +122,8 @@ enum EnergyCLI {
 
     static func run(_ args: [String]) -> Int32 {
         if args == ["help"] || args == ["--help"] { print(help); return 0 }
+        // 健康检查只读 video 的命令输出，再在本机汇总；不走应用的新命令。
+        if args == ["video", "--check"] { return videoCheck() }
         // api / mcp 是进程级命令，不经过应用 socket，也就不受请求校验约束。
         if args.first == "api" { return api(Array(args.dropFirst())) }
         if args.first == "mcp" {
@@ -136,6 +139,52 @@ enum EnergyCLI {
             print(String(decoding: response, as: UTF8.self))
             let result = try JSONSerialization.jsonObject(with: response) as? [String: Any]
             return result?["ok"] as? Bool == true ? 0 : 1
+        } catch {
+            print(String(decoding: errorJSON(String(describing: error)), as: UTF8.self))
+            return 1
+        }
+    }
+
+    /// 视频算力健康检查：复用只读 `video` 输出，汇成「每平台状态 + 上次成功 + 失败原因」。
+    /// 任一平台不是 ok 时退出码为 1，方便 launchd / 定时任务直接判断。
+    private static func videoCheck() -> Int32 {
+        do {
+            let response = try LocalControlServer.call(EnergyCLIRequest(command: "video", value: nil))
+            guard let root = try JSONSerialization.jsonObject(with: response) as? [String: Any],
+                  let platforms = root["platforms"] as? [[String: Any]] else {
+                print(String(decoding: errorJSON("视频健康报告无法解析"), as: UTF8.self))
+                return 1
+            }
+            let now = Date()
+            var healthy = !platforms.isEmpty
+            var rows: [[String: Any]] = []
+            for platform in platforms {
+                let state = platform["state"] as? String ?? "unknown"
+                if state != "ok" { healthy = false }
+                var item: [String: Any] = [
+                    "id": platform["id"] as? String ?? "",
+                    "title": platform["title"] as? String ?? "",
+                    "state": state,
+                ]
+                if let message = platform["message"] as? String { item["message"] = message }
+                if let balance = platform["balance"] as? [String: Any],
+                   let points = balance["points"], !(points is NSNull) {
+                    item["points"] = points
+                }
+                if let last = platform["lastSuccessAt"] as? Double {
+                    item["lastSuccessAt"] = last
+                    item["lastSuccessAgoSeconds"] = max(0, Int(now.timeIntervalSince1970 - last))
+                }
+                rows.append(item)
+            }
+            let payload: [String: Any] = [
+                "ok": healthy,
+                "checkedAt": Int(now.timeIntervalSince1970),
+                "platforms": rows,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            print(String(decoding: data, as: UTF8.self))
+            return healthy ? 0 : 1
         } catch {
             print(String(decoding: errorJSON(String(describing: error)), as: UTF8.self))
             return 1

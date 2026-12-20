@@ -21,6 +21,8 @@ final class BalanceMonitor {
     private let trae = TraeBalanceClient()
     private let zcode = ZCodeBalanceClient()
     private let grokBot = GrokBotBalanceClient()
+    private let antigravity = AntigravityQuotaClient()
+    private let openAI = OpenAIBalanceClient()
     private var timer: DispatchSourceTimer?
     private var grokResetRefresh: DispatchWorkItem?
     private var scheduledGrokReset: Date?
@@ -122,6 +124,12 @@ final class BalanceMonitor {
         case .grokbot:
             if config.grokBotEnabled { grokBot.fetch(completion: completion) }
             else { completion(provider.unconfigured("已在配置中关闭 Grok Bot 读取")) }
+        case .antigravity:
+            if config.antigravityEnabled { antigravity.fetch(completion: completion) }
+            else { completion(provider.unconfigured("已在配置中关闭 Antigravity 读取")) }
+        case .openai:
+            if let key = config.openaiAPIKey { openAI.fetch(apiKey: key, completion: completion) }
+            else { completion(provider.unconfigured("未找到 OpenAI API Key：可写入 ~/.config/codex-energy-bar/sources.json 的 openai.apiKey")) }
         }
     }
 

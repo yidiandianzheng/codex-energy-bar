@@ -408,6 +408,113 @@ extension MiniLayoutSnapshots {
         }
         verifyRailAccountValueContract(contentWidth: contentWidth)
 
+        // 侧栏 Codex 日期行下的两行预测：行高与日期行同节奏，默认请求不改变旧公式。
+        precondition(EnergyPanelLayout.railForecastHeight == EnergyPanelLayout.railDateHeight,
+                     "forecast rows share the 16 pt date-row rhythm")
+        precondition(EnergyPanelLayout.railForecastMaxRows == 2, "at most two forecast rows")
+        let forecastCodex = BalanceReading.codex(limits: [.init(id: "codex-primary", title: "5 小时",
+            remainingPercent: 80, resetsAt: Date().addingTimeInterval(3600), windowDurationMins: 300)])
+        let forecastLayout = EnergyPanelLayout.railContent(readings: [forecastCodex], videoRows: 0,
+            screenHeight: 900, resetCreditCount: 0, apiBenefitRegistered: false,
+            codexDateCount: 1, forecastRowCount: 2)
+        precondition(forecastLayout.radarForecastRows == 2, "a tall rail reserves both forecast rows")
+        precondition(abs(forecastLayout.size.height - (EnergyPanelLayout.railHeight(rows: 1)
+            + EnergyPanelLayout.railDateHeight + 2 * EnergyPanelLayout.railForecastHeight)) < 0.001,
+                     "window height includes the Codex date row and two forecast rows")
+        let railForecastDefaults = EnergyPanelLayout.railContent(readings: [forecastCodex], videoRows: 0,
+            screenHeight: 900, resetCreditCount: 0, apiBenefitRegistered: false, codexDateCount: 1)
+        precondition(railForecastDefaults.radarForecastRows == 0
+                     && abs(railForecastDefaults.size.height
+                            - (EnergyPanelLayout.railHeight(rows: 1) + EnergyPanelLayout.railDateHeight)) < 0.001,
+                     "forecastRowCount defaults to zero, keeping the old height formula")
+        print("PASS rail forecast rows height=\(forecastLayout.size.height) rows=\(forecastLayout.radarForecastRows)")
+
+        // 两行预测的点击入口：整行可点、行高固定、互不重叠，且都在窗口框内。
+        let forecastNow = Date()
+        let iso = ISO8601DateFormatter()
+        let forecastJSON = """
+        {"data":{"latest_reset":null,"scheduled_reset":{"status":"scheduled","scheduled_for":"\(iso.string(from: forecastNow.addingTimeInterval(7200)))","announced_at":"\(iso.string(from: forecastNow.addingTimeInterval(-3600)))","reset_type":"banked","text":"Visual fixture only","source":{}},"active_watch":{"reset_chance_percent":11,"forecast_window":"next 24 hours","observed_at":"\(iso.string(from: forecastNow))","expires_at":"\(iso.string(from: forecastNow.addingTimeInterval(1800)))","text":"Visual fixture only","source":{}}},"meta":{"generated_at":"\(iso.string(from: forecastNow))"}}
+        """
+        var forecastRadar = ResetRadarSnapshot(primary: try? JSONDecoder().decode(
+            ResetRadarSources.Primary.self, from: Data(forecastJSON.utf8)), checkedAt: forecastNow, errors: [])
+        if forecastRadar.primary == nil {
+            // 解码失败时退回一个只含公共概率的快照，仍能验证两行入口。
+            let fallback = """
+            {"data":{"latest_reset":null,"scheduled_reset":null,"active_watch":{"reset_chance_percent":11,"forecast_window":"next 24 hours","observed_at":"\(iso.string(from: forecastNow))","expires_at":"\(iso.string(from: forecastNow.addingTimeInterval(1800)))","text":"Visual fixture only","source":{}}},"meta":{"generated_at":"\(iso.string(from: forecastNow))"}}
+            """
+            forecastRadar = ResetRadarSnapshot(primary: try? JSONDecoder().decode(
+                ResetRadarSources.Primary.self, from: Data(fallback.utf8)), checkedAt: forecastNow, errors: [])
+        }
+        precondition(forecastRadar.publicResetRailForecast(now: forecastNow).value == "24h · 11%")
+        let required = forecastLayout.size.height + EnergyPanelLayout.railNightWatchHeight
+        func layoutWithStandby(_ height: CGFloat) -> EnergyPanelLayout.RailContent {
+            EnergyPanelLayout.railContent(readings: [forecastCodex], videoRows: 0,
+                screenHeight: height, resetCreditCount: 0, apiBenefitRegistered: false,
+                codexDateCount: 1, forecastRowCount: 2, includeNightWatch: true)
+        }
+        let watchLayout = layoutWithStandby(required)
+        let shortLayout = layoutWithStandby(required - 1)
+        precondition(watchLayout.showsNightWatch && watchLayout.size.height == required)
+        precondition(!shortLayout.showsNightWatch && shortLayout.size == forecastLayout.size)
+        precondition(watchLayout.radarForecastRows == 2 && shortLayout.radarForecastRows == 2)
+        let forecastRail = SideRailView(readings: [forecastCodex],
+            advice: AIUsageAdvisor.advise(readings: [forecastCodex], now: forecastNow),
+            codexResetRows: forecastLayout.codexResetRows, resetCreditViewportRows: 0,
+            showsAPIBenefit: false, resetCredits: nil, now: forecastNow,
+            showAccount: { _ in }, radarSnapshot: forecastRadar,
+            radarForecastRows: forecastLayout.radarForecastRows, showRadar: {},
+            nightWatch: RailNightWatchRow(mode: .visible, isActive: false, confirmRemaining: 3,
+                                          status: nil, chooseMode: {}, toggle: {}))
+            .frame(width: watchLayout.size.width, height: watchLayout.size.height)
+            .background(Color(nsColor: .windowBackgroundColor))
+        let forecastView = NSHostingView(rootView: forecastRail)
+        let forecastFrame = CGRect(origin: .zero, size: watchLayout.size)
+        let forecastWindow = NSWindow(contentRect: forecastFrame, styleMask: .borderless, backing: .buffered, defer: false)
+        forecastWindow.isReleasedWhenClosed = false
+        forecastWindow.contentView = forecastView
+        forecastView.frame = forecastFrame
+        forecastView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        forecastView.layoutSubtreeIfNeeded()
+        let radarRects = markers(in: forecastView).compactMap { region -> CGRect? in
+            guard case .radar = region.target else { return nil }
+            return region.convert(region.bounds, to: forecastView)
+        }
+        precondition(radarRects.count == 2, "both forecast rows publish their radar hit region")
+        precondition(radarRects.allSatisfy { abs($0.height - EnergyPanelLayout.railForecastHeight) < 0.01 },
+                     "each forecast row keeps the 16 pt date-row height")
+        precondition(radarRects.allSatisfy { forecastFrame.insetBy(dx: -0.5, dy: -0.5).contains($0) },
+                     "forecast hit regions stay inside the rail window")
+        precondition(!radarRects[0].insetBy(dx: 0.1, dy: 0.1).intersects(radarRects[1]),
+                     "the two forecast hit regions must not overlap")
+        print("PASS rail forecast hit regions=\(radarRects)")
+
+        let watchRects = markers(in: forecastView).compactMap { region -> CGRect? in
+            guard region.target == .nightWatchMode || region.target == .nightWatch else { return nil }
+            return region.convert(region.bounds, to: forecastView)
+        }
+        precondition(watchRects.count == 2 && !watchRects[0].intersects(watchRects[1]))
+        precondition(watchRects.allSatisfy { rect in
+            forecastFrame.insetBy(dx: -0.5, dy: -0.5).contains(rect) && rect.width >= 37
+                && abs(rect.height - EnergyPanelLayout.railNightWatchHeight) < 0.01
+                && !radarRects.contains(where: { rect.intersects($0) })
+        })
+        let suite = "RailStandbyTest-" + UUID().uuidString
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let standby = NightWatchController(sleepRequest: { _ in fatalError("unexpected display sleep") },
+                                           installRecoveryShortcut: false)
+        let standbyStore = EnergyStore(defaults: preferences, startsTimers: false, nightWatch: standby)
+        var openedModes = 0
+        standbyStore.showNightWatchModes = { openedModes += 1 }
+        standbyStore.activate(.nightWatch)
+        precondition(standbyStore.isNightWatchConfirming && !standbyStore.isNightWatchActive)
+        standbyStore.activate(.nightWatchMode)
+        precondition(openedModes == 1 && !standbyStore.isNightWatchConfirming)
+        standbyStore.setNightWatchMode(.visible)
+        precondition(standbyStore.nightWatchMode == .visible && !standbyStore.isNightWatchActive)
+        print("PASS rail standby layout, confirmation and mode choice \(watchRects)")
+
         let screenHeight: CGFloat = 900
         let capacity = EnergyPanelLayout.railRowCapacity(screenHeight: screenHeight)
         for visible in 0...20 {

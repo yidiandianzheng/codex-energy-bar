@@ -12,11 +12,16 @@ struct SideRailView: View {
     var codexResetRows: Int = 0
     let resetCreditViewportRows: Int
     let showsAPIBenefit: Bool
+    /// 账户行下方的额度重置日期行数（按账户 id）。目前由 Antigravity 使用。
+    var accountResetRows: [String: Int] = [:]
     let resetCredits: RateLimitResetCreditsSummary?
     let now: Date
     let showAccount: (String) -> Void
 
     var radarSnapshot: ResetRadarSnapshot? = nil
+    /// Codex 日期行下方的预测行：2 = 重置预测 / 福利预测各一行，1 = 合成一行双入口。
+    /// 行数由 `EnergyPanelLayout.railContent` 按屏高算出，视图不再自行测量。
+    var radarForecastRows: Int = 0
     var showsCountdown = false
     var showRadar: () -> Void = {}
 
@@ -35,6 +40,7 @@ struct SideRailView: View {
     var videoPlatforms: [VideoPlatformReading] = []
     var videoRows: Int = 0
     var showVideo: () -> Void = {}
+    var nightWatch: RailNightWatchRow? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -59,10 +65,14 @@ struct SideRailView: View {
                         ForEach(reading.windows.prefix(codexResetRows)) { window in
                             codexResetRow(window, reading: reading)
                         }
-                    }
-                    if resetCreditViewportRows > 0, reading.id == BalanceReading.codexID {
-                        resetCreditSection(reading)
+                        if radarForecastRows > 0 { radarForecastSection }
+                        if resetCreditViewportRows > 0 { resetCreditSection(reading) }
                         if showsAPIBenefit { apiBenefitRow }
+                    }
+                    if let rows = accountResetRows[reading.id], rows > 0 {
+                        ForEach(Array(reading.windows.filter { $0.resetAt != nil }.prefix(rows))) { window in
+                            accountResetRow(window, reading: reading)
+                        }
                     }
                 }
             }
@@ -70,6 +80,7 @@ struct SideRailView: View {
 
             videoSection
             pricingRow
+            if let nightWatch { nightWatch.overlay(alignment: .top) { separator } }
             statusStrip
         }
     }
@@ -104,9 +115,146 @@ struct SideRailView: View {
         .accessibilityValue(value)
     }
 
+    /// Codex 日期行下方的两行预测。文字全部来自 `ResetRadarSnapshot` 的纯逻辑，
+    /// 视图只负责排版；60 秒定时重绘让休眠唤醒后过期的读数自动撤回，不新增任何请求。
+    private var radarForecastSection: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let publicReset = radarSnapshot?.publicResetRailForecast(now: context.date)
+                ?? missingForecast(.publicReset)
+            let bankedReward = radarSnapshot?.bankedRewardRailForecast(now: context.date)
+                ?? missingForecast(.bankedReward)
+            if radarForecastRows >= 2 {
+                VStack(spacing: 0) {
+                    radarForecastRow(publicReset)
+                    radarForecastRow(bankedReward)
+                }
+            } else {
+                radarCombinedForecastRow(publicReset, bankedReward)
+            }
+        }
+        .frame(height: CGFloat(min(radarForecastRows, EnergyPanelLayout.railForecastMaxRows))
+                * EnergyPanelLayout.railForecastHeight)
+    }
+
+    private func missingForecast(_ kind: ResetRadarSnapshot.RailForecast.Kind)
+        -> ResetRadarSnapshot.RailForecast {
+        ResetRadarSnapshot.RailForecast(
+            kind: kind, value: "待同步", compactValue: "待同步",
+            detail: (kind == .publicReset ? "公共额度重置" : "重置卡福利") + " · 等待首次同步")
+    }
+
+    private func radarForecastRow(_ forecast: ResetRadarSnapshot.RailForecast) -> some View {
+        Button { showRadar() } label: {
+            HStack(spacing: 2) {
+                Text(forecast.kind.rawValue)
+                Spacer(minLength: 1)
+                Text(forecast.value).monospacedDigit().layoutPriority(1)
+            }
+            .font(EnergyTypography.Mini.unit)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, EnergyPanelLayout.railContentInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(EnergyPressStyle())
+        .frame(height: EnergyPanelLayout.railForecastHeight)
+        .background(CompactActionRegion(target: .radar))
+        .help(forecast.detail)
+        .accessibilityLabel(forecast.kind.rawValue + "，查看重置雷达")
+        .accessibilityValue(forecast.detail)
+    }
+
+    /// 屏高只够一行时，把两个入口合成一行；完整时间、来源与数据状态仍放在 help / 无障碍里。
+    private func radarCombinedForecastRow(_ publicReset: ResetRadarSnapshot.RailForecast,
+                                          _ bankedReward: ResetRadarSnapshot.RailForecast) -> some View {
+        let detail = publicReset.detail + "；" + bankedReward.detail
+        return Button { showRadar() } label: {
+            HStack(spacing: 4) {
+                Text("重置")
+                    .font(EnergyTypography.Mini.caption)
+                    .foregroundStyle(.secondary)
+                Text(publicReset.compactValue)
+                    .font(EnergyTypography.Mini.unit)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Text("·")
+                    .font(EnergyTypography.Mini.caption)
+                    .foregroundStyle(.secondary)
+                Text("福利")
+                    .font(EnergyTypography.Mini.caption)
+                    .foregroundStyle(.secondary)
+                Text(bankedReward.compactValue)
+                    .font(EnergyTypography.Mini.unit)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer(minLength: 0)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, EnergyPanelLayout.railContentInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(EnergyPressStyle())
+        .frame(height: EnergyPanelLayout.railForecastHeight)
+        .background(CompactActionRegion(target: .radar))
+        .help(detail)
+        .accessibilityLabel("重置预测与福利预测，查看重置雷达")
+        .accessibilityValue(detail)
+    }
+
+    /// 通用账户额度重置行（Antigravity）：左侧窗口名，右侧「剩余% · 重置时间」。
+    /// 时间用北京时间，和账户页里的「恢复」口径一致。
+    private func accountResetRow(_ window: BalanceWindowReading, reading: BalanceReading) -> some View {
+        let label = Self.resetRowLabel(window)
+        let date = window.resetAt.map { Self.resetRowDate($0) } ?? "未提供"
+        let value = "\(window.remainingPercent)% · \(date)"
+        return Button { showAccount(reading.id) } label: {
+            HStack(spacing: 2) {
+                Text(label)
+                Spacer(minLength: 1)
+                Text(value).monospacedDigit().layoutPriority(1)
+            }
+            .font(EnergyTypography.Mini.unit)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, EnergyPanelLayout.railContentInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(EnergyPressStyle())
+        .frame(height: EnergyPanelLayout.railDateHeight)
+        .background(CompactActionRegion(target: .account(reading.id)))
+        .help("\(reading.title) \(label) · 剩余 \(window.remainingPercent)% · \(date) 重置（北京时间）")
+        .accessibilityLabel("\(reading.title) \(label)重置时间")
+        .accessibilityValue("剩余 \(window.remainingPercent)%，\(date) 重置")
+    }
+
+    private static func resetRowLabel(_ window: BalanceWindowReading) -> String {
+        if let mins = window.durationMins, mins > 0 {
+            if mins >= 24 * 60 { return "周额度" }
+            if mins % 60 == 0 { return "\(max(1, mins / 60)) 小时额度" }
+        }
+        return window.title.replacingOccurrences(of: "剩余额度", with: "")
+    }
+
+    private static let resetRowFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "MM/dd HH:mm"
+        return formatter
+    }()
+
+    private static func resetRowDate(_ date: Date) -> String {
+        resetRowFormatter.string(from: date)
+    }
+
     @ViewBuilder
-    private func resetCreditSection(_ codex: BalanceReading) -> some View {
-        let cards = ResetCreditRailCards(summary: resetCredits, now: now)
+    private func resetCreditSection(_ codex: BalanceReading) -> some View {        let cards = ResetCreditRailCards(summary: resetCredits, now: now)
         if cards.count > resetCreditViewportRows {
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
@@ -398,7 +546,8 @@ private struct SideRailRow: View {
 }
 
 /// 竖条的优惠行：与横条共用 DeepSeek 峰谷倒计时口径，独占一行显示
-/// 图标 + DeepSeek + 时段 + 秒级倒计时，点击打开省钱灯页。
+/// DeepSeek + 时段 + 秒级倒计时，点击打开省钱灯页。
+/// 这一行不再放彩色灯点：竖条其余行都是单色文字，绿点会跳成唯一的高饱和色块。
 private struct RailPricingRow: View {
     let snapshot: PricingSnapshot
     let action: () -> Void
@@ -408,10 +557,6 @@ private struct RailPricingRow: View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             Button(action: action) {
                 HStack(spacing: 4) {
-                    Image(systemName: PricingLightStyle.symbol(for: PricingPeriodCountdown.light(in: snapshot)))
-                        .font(EnergyTypography.Icon.compact)
-                        .foregroundStyle(PricingLightStyle.color(for: PricingPeriodCountdown.light(in: snapshot)))
-                        .accessibilityHidden(true)
                     Text("DeepSeek")
                         .font(EnergyTypography.Mini.caption)
                         .foregroundStyle(.secondary)
@@ -554,5 +699,67 @@ private struct RailVideoRow: View {
     private var isStale: Bool {
         if case .stale = reading.state { return true }
         return false
+    }
+}
+
+/// 侧栏左侧打开方式菜单，右侧独立确认开关，两个区域不共享点击动作。
+struct RailNightWatchRow: View {
+    let mode: NightWatchMode
+    let isActive: Bool
+    let confirmRemaining: Int
+    let status: String?
+    let chooseMode: () -> Void
+    let toggle: () -> Void
+    @State private var hoveringMode = false
+    @State private var hoveringToggle = false
+
+    private var actionTitle: String { isActive ? "关闭" : "开启" }
+    private var confirming: Bool { confirmRemaining > 0 }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: chooseMode) {
+                HStack(spacing: 3) {
+                    Image(systemName: isActive ? "moon.fill" : "moon")
+                        .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                    Text("AI 24h 待命")
+                    Spacer(minLength: 0)
+                    Text(mode == .visible ? "可视" : "熄屏").fontWeight(.medium)
+                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .medium))
+                }
+                .foregroundStyle(hoveringMode || isActive ? Color.primary : Color.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
+            .onHover { hoveringMode = $0 }
+            .background(CompactActionRegion(target: .nightWatchMode))
+            .accessibilityLabel("待命方式")
+            .accessibilityValue(mode.title)
+            .help([status, "当前" + mode.title + "，点击选择可视或熄屏。待命中切换到熄屏会请求显示器休眠。"]
+                .compactMap { $0 }.joined(separator: " · "))
+
+            Button(action: toggle) {
+                Text(confirming ? "确认 \(confirmRemaining)" : actionTitle)
+                    .monospacedDigit()
+                    .fontWeight(.medium)
+                    .foregroundStyle(confirming || isActive ? Color.accentColor : Color.primary)
+                    .frame(width: 38, height: 17)
+                    .background(Capsule().fill(hoveringToggle || confirming ? EnergyVisualStyle.hoverFill : .clear))
+                    .overlay(Capsule().stroke(EnergyVisualStyle.statusChipStroke, lineWidth: 0.5))
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .onHover { hoveringToggle = $0 }
+            .background(CompactActionRegion(target: .nightWatch))
+            .accessibilityLabel(actionTitle + " AI 24小时待命")
+            .accessibilityValue(confirming ? "再次点击确认，\(confirmRemaining) 秒后取消" : (isActive ? "已开启" : "已关闭"))
+            .help("3 秒内点击两次" + actionTitle + " AI 24小时待命。当前" + mode.title + "。")
+        }
+        .buttonStyle(.plain)
+        .font(EnergyTypography.Mini.caption)
+        .lineLimit(1)
+        .minimumScaleFactor(0.9)
+        .padding(.horizontal, EnergyPanelLayout.railContentInset)
+        .frame(height: EnergyPanelLayout.railNightWatchHeight)
     }
 }

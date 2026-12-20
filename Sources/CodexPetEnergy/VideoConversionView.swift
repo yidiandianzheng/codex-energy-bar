@@ -70,6 +70,11 @@ struct VideoConversionView: View {
                     }
                 }
             }.textFieldStyle(.roundedBorder)
+            HStack(spacing: 5) {
+                Link("积分单价交叉核验 · radar.guuguo.top", destination: VideoPlatformReferencePrice.crossCheckURL)
+                Text("· 第三方聚合，每日巡检；调价以官网价目为准")
+            }
+            .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
             if let error { Text(error).font(EnergyTypography.Detail.caption).foregroundStyle(EnergyVisualStyle.railLowBalanceAccent) }
             Divider()
             HStack {

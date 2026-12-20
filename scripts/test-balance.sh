@@ -32,6 +32,7 @@ swiftc "${SWIFT_ARGS[@]}" \
     "$ROOT_DIR/Sources/CodexPetEnergy/UsageInsightsModels.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/UsageAdvisor.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/DeepSeekBalanceClient.swift" \
+    "$ROOT_DIR/Sources/CodexPetEnergy/OpenAIBalanceClient.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/GeminiBalanceClient.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/WorkBuddyBalanceClient.swift" \
     "$ROOT_DIR/Sources/CodexPetEnergy/QwenWorkBalanceClient.swift" \

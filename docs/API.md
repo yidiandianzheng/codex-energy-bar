@@ -144,5 +144,5 @@ zsh scripts/test-mcp.sh
 1. 先 `get_advice`（或 `GET /advice`）拿结论，再用 `get_quota` / `get_forecast` 看它引用的具体窗口；`reason` 字段告诉你能不能据此做决定。
 2. 把「余额」和「积分」当作不可比的信息：只有 `crossAccountComparable: true` 的账户才参与「建议改用 X」；短时窗口（如 5 小时）耗尽只会给「等重置」提示（`waitHint`、`constraint.allowsCrossAccountSwitch == false`），不是换账户的信号。
 3. 数据是采样快照，不是实时流。看 `generatedAt` 和各账户的 `fresh`，`false` 时先去开算力环刷一次，再回来读。
-4. 视频算力是独立模块：查 LibTV、小云雀与新片场 AIGC 的积分、可生成分钟数与更新倒计时用 `get_video_compute`（或 `GET /video`、`energyctl video`）。小云雀的 `updateIsEstimated: true` 表示「按近两月发放推断」的预计日期，转述时要写「预计更新」；新片场只有从 Shotlab CLI 读到的创作币余额与空间名，没有到期 / 更新日期；`unconfigured` / `failed` 时按原样转述原因，不要自己补余额或分钟数。
+4. 视频算力是独立模块：查 LibTV、小云雀与新片场 AIGC 的积分、可生成分钟数与更新倒计时用 `get_video_compute`（或 `GET /video`、`energyctl video`）。健康检查用 `energyctl video --check`：只读输出每平台 `state`、`message`、`lastSuccessAt` 与积分，任一平台不是 `ok` 时退出码为 1。小云雀的 `updateIsEstimated: true` 表示「按近两月发放推断」的预计日期，转述时要写「预计更新」；新片场只有从 Shotlab CLI 读到的创作币余额与空间名，没有到期 / 更新日期；`unconfigured` / `failed` 时按原样转述原因，不要自己补余额或分钟数。
 5. 接口不提供任何写操作。要改窗口、尺寸、待命、专注计时，用 `energyctl` 的对应命令，或在应用里操作。

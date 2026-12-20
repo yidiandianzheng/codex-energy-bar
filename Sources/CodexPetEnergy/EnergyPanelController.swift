@@ -85,6 +85,13 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             activateCompactTarget: { [weak store] in store?.activate($0) }
         )
         panel.contentView = contentView
+        store.showNightWatchModes = { [weak self] in
+            guard let self, let view = self.panel.contentView else { return }
+            let offset = EnergyPanelLayout.railStatusHeight
+            let point = CGPoint(x: EnergyPanelLayout.railContentInset,
+                                y: view.isFlipped ? view.bounds.maxY - offset : view.bounds.minY + offset)
+            PanelMenuPresenter.popUpAt(self.makeNightWatchModeMenu(), point, view)
+        }
         // 右键 / Control+左键改由窗口层判定：事件对象在手，不必再在 hitTest 里猜 currentEvent。
         // 不命中时返回 false，窗口原样下发，左键点击 / 拖动 / hover 行为一字未改。
         panel.interceptMenuTrigger = { [weak contentView] event in
@@ -758,14 +765,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         nightWatchItem.toolTip = "熄屏待命让显示器真正休眠、电脑继续运行；唤醒后可能需要解锁。可视待命保持屏幕亮着。"
         menu.addItem(nightWatchItem)
         let modeItem = NSMenuItem(title: "待命方式：\(store.nightWatchMode.title)", action: nil, keyEquivalent: "")
-        let modeMenu = NSMenu(title: "待命方式")
-        for mode in NightWatchMode.allCases {
-            let option = item(mode.title, action: #selector(changeNightWatchMode(_:)))
-            option.representedObject = mode.rawValue
-            option.state = store.nightWatchMode == mode ? .on : .off
-            modeMenu.addItem(option)
-        }
-        modeItem.submenu = modeMenu
+        modeItem.submenu = makeNightWatchModeMenu()
         menu.addItem(modeItem)
         for report in store.nightWatchDisplayStatuses {
             let status = NSMenuItem(title: "\(report.name)：\(report.message)", action: nil, keyEquivalent: "")
@@ -868,6 +868,17 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         case .working: return "暂停专注（剩余 \(remaining)）"
         case .resting: return "结束休息，开始下一轮（剩余 \(remaining)）"
         }
+    }
+
+    private func makeNightWatchModeMenu() -> NSMenu {
+        let modeMenu = NSMenu(title: "待命方式")
+        for mode in NightWatchMode.allCases {
+            let option = item(mode.title, action: #selector(changeNightWatchMode(_:)))
+            option.representedObject = mode.rawValue
+            option.state = store.nightWatchMode == mode ? .on : .off
+            modeMenu.addItem(option)
+        }
+        return modeMenu
     }
 
     private func showMore() {

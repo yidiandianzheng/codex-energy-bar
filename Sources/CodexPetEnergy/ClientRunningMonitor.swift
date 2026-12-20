@@ -57,6 +57,10 @@ final class ClientRunningMonitor {
         where identifiers.contains(bundleIdentifier) {
             accounts.insert(account)
         }
+        for (account, bundleIdentifiers) in AccountVisibility.additionalClientBundleIdentifiers
+        where bundleIdentifiers.contains(where: identifiers.contains) {
+            accounts.insert(account)
+        }
         return accounts
     }
 }

@@ -67,6 +67,16 @@ enum LibTVParsing {
         return text
     }
 
+    /// 上游 `code` 非 0 时给出可行动的原因；`401` 是登录过期，不能再报成「无法解析」。
+    static func failureReason(from data: Data) -> String? {
+        guard let root = jsonObject(data), let code = intValue(root["code"]), code != 0 else { return nil }
+        if code == 401 {
+            return "LibTV 登录已失效（code=401 未登录），请在 LibTV 客户端重新登录后重试"
+        }
+        let message = stringValue(root["msg"]) ?? ""
+        return "LibTV 接口返回异常（code=\(code)\(message.isEmpty ? "" : " \(message)")）"
+    }
+
     /// GET /api/www/member/memberPower/list。
     /// 优先选 expireTime 在未来的第一项；都不在未来时退回第一项。
     static func memberPower(from data: Data, now: Date) -> MemberPower? {
@@ -193,7 +203,9 @@ final class LibTVVideoComputeClient {
         switch request(endpoints.account, token: token) {
         case .success(let data):
             account = LibTVParsing.account(from: data)
-            if account == nil { failures.append("账户信息无法解析") }
+            if account == nil {
+                failures.append(LibTVParsing.failureReason(from: data) ?? "账户信息无法解析")
+            }
         case .failure(let failure):
             failures.append(failure.message)
         }
@@ -202,7 +214,9 @@ final class LibTVVideoComputeClient {
         switch request(endpoints.memberPower, token: token) {
         case .success(let data):
             power = LibTVParsing.memberPower(from: data, now: now)
-            if power == nil { failures.append("积分明细无法解析") }
+            if power == nil {
+                failures.append(LibTVParsing.failureReason(from: data) ?? "积分明细无法解析")
+            }
         case .failure(let failure):
             failures.append(failure.message)
         }

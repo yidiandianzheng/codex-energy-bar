@@ -8,6 +8,9 @@ struct VideoPlatformReferencePrice {
     let sourceURL: URL
     let verifiedOn: String
 
+    /// 第三方聚合页：每日巡检各家上游积分单价，只用于对照官方价目表，不替代官网来源。
+    static let crossCheckURL = URL(string: "https://radar.guuguo.top/cn/video-credit-rates.html")!
+
     static func forPlatform(_ id: String) -> Self? {
         switch id {
         case "libtv":

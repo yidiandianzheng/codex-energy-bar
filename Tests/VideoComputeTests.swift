@@ -164,6 +164,14 @@ private func testAccountParsing() {
     check(account?.usedPower == 15_284, "usedPower = 15284")
     check(LibTVParsing.account(from: Data(#"{"code":10021,"data":{}}"#.utf8)) == nil,
           "非 0 code 不解析成账户")
+    check(LibTVParsing.failureReason(from: Data(#"{"code":401,"msg":"未登录","data":null}"#.utf8))
+            == "LibTV 登录已失效（code=401 未登录），请在 LibTV 客户端重新登录后重试",
+          "401 归类成登录失效，不再报「无法解析」")
+    check(LibTVParsing.failureReason(from: Data(#"{"code":10021,"msg":"参数错误","data":{}}"#.utf8))
+            == "LibTV 接口返回异常（code=10021 参数错误）",
+          "其它非 0 code 保留官方 code 与 msg")
+    check(LibTVParsing.failureReason(from: Data(#"{"code":0,"data":{}}"#.utf8)) == nil,
+          "code 0 没有失败原因")
     check(LibTVParsing.account(from: Data("not json".utf8)) == nil, "坏 JSON 不解析成账户")
 }
 
@@ -296,6 +304,10 @@ private func testXiaoyunqueCreditParsing() {
     check(XiaoyunqueParsing.credit(from: Data(failed.utf8)) == nil, "非 0 ret 不解析成积分")
     check(XiaoyunqueParsing.failureReason(from: Data(failed.utf8)) == "小云雀服务忙，请稍后重试",
           "1014 给「服务忙」")
+    let loginExpired = #"{"ret":"1015","errmsg":"login required","data":{}}"#
+    check(XiaoyunqueParsing.failureReason(from: Data(loginExpired.utf8))
+            == "小云雀会话校验未通过（ret=1015），请先在小云雀客户端打开工作台后重试；仍失败可重新登录小云雀",
+          "1015 保留错误码，给可操作建议但不武断断言必须重新登录")
     check(XiaoyunqueParsing.failureReason(from: Data(xyqCreditFixture.utf8)) == nil, "ret 0 没有失败原因")
     check(XiaoyunqueParsing.failureReason(from: Data("not json".utf8)) == "小云雀接口返回异常",
           "坏 JSON 给统一原因")
@@ -551,6 +563,67 @@ private func testXinpianchangComposition() {
     check(missing.state.name == "unconfigured" && missing.showsData == false,
           "没有 CLI 时是未配置，不是 0 积分")
     check(missing.railValueText == "没充值", "rail 未配置短词")
+}
+
+private func testFailureRailLines() {
+    let lastSuccess = now.addingTimeInterval(-23 * 60)
+    var reading = railReading("libtv", kind: .libtv, state: .failed("LibTV 登录已失效"), points: nil)
+    reading.lastSuccessAt = lastSuccess
+    check(reading.railDateLines == ["上次成功 " + VideoComputeText.railDate(lastSuccess)],
+          "失败时 rail 写上次成功时间，不再写「积分到期 未取得」")
+    check(reading.railDetailParts.contains { $0.hasPrefix("上次成功 ") },
+          "help 明细里也带上次成功时间")
+    var neverSucceeded = railReading("xiaoyunque", kind: .xiaoyunque,
+                                     state: .failed("小云雀登录会话已失效"), points: nil)
+    neverSucceeded.lastSuccessAt = nil
+    check(neverSucceeded.railDateLines.isEmpty,
+          "从未成功过就不编时间，行下不占位")
+    // 短提示不能吃掉详情：错误码、建议与上次成功必须同时留在 help / 无障碍里。
+    var actionable = railReading("xiaoyunque", kind: .xiaoyunque, state: .failed(
+        "小云雀会话校验未通过（ret=1015），请先在小云雀客户端打开工作台后重试；仍失败可重新登录小云雀"),
+        points: nil)
+    actionable.lastSuccessAt = lastSuccess
+    check(actionable.railValueText == "会话异常" && actionable.railDateLines
+            == ["上次成功 " + VideoComputeText.railDate(lastSuccess)],
+          "短提示与上次成功时间同时保留")
+    check(actionable.railHelpText.contains("ret=1015")
+        && actionable.railAccessibilityValue.contains("ret=1015"),
+          "help 与无障碍都保留机器可读错误码")
+}
+
+private func testPersonalCreditsCLI() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let command = folder.appendingPathComponent("fixture")
+    let client = XiaoyunqueVideoComputeClient(cookieDatabaseURL: folder.appendingPathComponent("missing"),
+                                             creditTool: command)
+    func probe(_ json: String, exitCode: Int = 0) throws -> VideoPlatformReading {
+        let script = """
+        #!/bin/sh
+        [ "$*" = "get-credit-balance --team-id 0" ] || exit 42
+        echo 'private diagnostic' >&2
+        echo '\(json)'
+        exit \(exitCode)
+        """
+        try script.write(to: command, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
+        return client.fetch(now: now)
+    }
+    let personal = try probe(#"{"total_remain_amount":"2468"}"#)
+    check(personal.state == .ok && personal.railValueText == "2,468", "小云雀个人空间可回退到官方 CLI")
+    check(personal.balance?.memberPoints == nil && personal.balance?.bonusPoints == nil
+        && personal.balance?.nextUpdateAt == nil && (personal.note ?? "").contains("个人空间")
+        && !(personal.note ?? "").contains("private diagnostic"), "个人余额不补分项、不混用桌面流水或泄露诊断")
+    let zero = try probe(#"{"total_remain_amount":0}"#)
+    check(zero.state == .ok && zero.balance?.points == 0, "小云雀真实零余额是有效读数")
+    for invalid in ["{}", "bad", #"{"total_remain_amount":true}"#, #"{"total_remain_amount":"-4"}"#,
+                    #"{"total_remain_amount":"NaN"}"#, #"{"total_remain_amount":"inf"}"#] {
+        let reading = try probe(invalid)
+        check(reading.balance?.points == nil && !reading.state.isUsable, "CLI 无效值不能冒充积分")
+    }
+    let failed = try probe(#"{"total_remain_amount":"3"}"#, exitCode: 1)
+    check(failed.balance?.points == nil, "CLI 失败不采信输出")
 }
 
 private func testXinpianchangCLIOutput() throws {
@@ -858,6 +931,26 @@ private func testRailPresentation() {
     check(railReading("libtv", kind: .libtv, state: .loading, points: nil).railValueText == "…", "加载中用省略号")
     check(railReading("libtv", kind: .libtv, state: .failed("读取失败"), points: nil).railValueText == "失败",
           "失败用短词")
+    // 现场 BUG-001 / 002：侧栏的「失败」必须能指向下一步，而不是一个笼统结论。
+    let xiaoyunque1015 = railReading("xiaoyunque", kind: .xiaoyunque, state:
+        .failed(XiaoyunqueParsing.failureReason(from: Data(#"{"ret":"1015","errmsg":"login required","data":{}}"#.utf8))!),
+        points: nil)
+    check(xiaoyunque1015.railValueText == "会话异常", "1015 在侧栏显示「会话异常」")
+    check(xiaoyunque1015.railHelpText.contains("ret=1015")
+        && xiaoyunque1015.railHelpText.contains("小云雀客户端"),
+          "详情仍保留错误码与建议")
+    let upstream = railReading("xinpianchang", kind: .xinpianchang, state:
+        XinpianchangParsing.failureState(from: Data(#"{"ok":false,"error":{"code":"upstream_error"}}"#.utf8))!,
+        points: nil)
+    check(upstream.railValueText == "服务异常", "upstream_error 在侧栏显示「服务异常」")
+    check(upstream.railHelpText.contains("upstream_error") && upstream.railHelpText.contains("官网"),
+          "新片场详情保留错误码与官网核对建议")
+    check(railReading("xiaoyunque", kind: .xiaoyunque,
+        state: .failed("小云雀服务忙，请稍后重试（ret=1014）"), points: nil).railValueText == "服务异常",
+        "限流也归入服务异常，不误导成登录问题")
+    check(railReading("xinpianchang", kind: .xinpianchang,
+        state: .failed("Shotlab 登录已失效，请重新登录 Shotlab"), points: nil).railValueText == "需登录",
+        "只有明确登录失败才提示需登录")
     check(railReading("libtv", kind: .libtv, state: .unconfigured("未配置凭据"), points: nil).railValueText == "没充值",
           "未配置用短词")
     check(railReading("libtv", kind: .libtv, state: .ok, points: nil).railValueText == "—",
@@ -953,7 +1046,41 @@ private func testLowCreditHighlight() {
     }
 }
 
+private func testWebsiteReadings() {
+    let grants = VideoWebObservation.Grants(account: "personal",
+        previous: date("2026-11-14T17:44:00+08:00")!, latest: date("2026-12-14T17:48:00+08:00")!)
+    let checked = date("2026-12-20T18:36:00+08:00")!
+    let day = grants.nextDay(for: "personal", now: checked)
+    check(day == "2027-01-14", "跨年按自然月推算到天")
+    check(grants.nextDay(for: "different", now: checked) == nil
+        && grants.nextDay(for: "personal", now: date("2027-01-15T00:00:00+08:00")!) == nil,
+        "换账号或超过预计日期不能继续沿用")
+    var xy = railReading("xiaoyunque", kind: .xiaoyunque, state: .ok, points: 650)
+    xy.balance?.estimatedUpdateDay = day
+    xy.balance?.updateIsEstimated = true
+    check(xy.railDateLines == ["预计更新 2027-01-14"] && xy.balance?.nextUpdateAt == nil,
+          "侧栏只展示可核实的发放日，不虚构时间")
+    var lib = railReading("libtv", kind: .libtv, state: .ok, points: 100,
+                          expiresAt: epoch(1_795_103_999), nextUpdateAt: epoch(1_795_104_000))
+    lib.balance?.membershipEndDay = "2027-06-24"
+    check(lib.railDateLines == ["积分到期 2026-11-19 23:59", "额度更新 2026-11-20 00:00"]
+          && !lib.railHelpText.contains("会员到期"), "LibTV 只显示两项积分时间")
+    let wallet = VideoWebObservation.Wallet(account: "personal", checkedAt: checked, points: 123.4)
+    let failure = VideoComputeState.failed("upstream_error")
+    let snapshot = wallet.fallback(for: "personal", now: checked, failure: failure)
+    check(snapshot?.railValueText == "123.4" && snapshot?.railDateLines == ["官网核对 2026-12-20 18:36"]
+          && snapshot?.currentPoints(at: checked) == nil && snapshot?.state.name == "stale",
+          "网页值有核对时间，不作为可用实时余额")
+    check(wallet.fallback(for: "other", now: checked, failure: failure) == nil
+        && wallet.fallback(for: "personal", now: checked, failure: .ok) == nil
+        && wallet.fallback(for: "personal", now: checked.addingTimeInterval(86400), failure: failure) == nil
+        && wallet.fallback(for: "personal", now: checked.addingTimeInterval(-10), failure: failure) == nil,
+        "新片场换号、过期、未来时间或实时查询成功都不用旧记录")
+}
+
 // MARK: - 入口
+
+testWebsiteReadings()
 
 testLowCreditHighlight()
 testScopedMonitor()
@@ -971,6 +1098,9 @@ testXiaoyunqueComposition()
 testXiaoyunquePartialFailures()
 testXinpianchangParsing()
 testXinpianchangComposition()
+testFailureRailLines()
+do { try testPersonalCreditsCLI() }
+catch { failures.append("小云雀 CLI fixture 无法运行：\(error)") }
 do { try testXinpianchangCLIOutput() }
 catch { failures.append("新片场 CLI fixture 无法运行：\(error)") }
 testCountdownText()

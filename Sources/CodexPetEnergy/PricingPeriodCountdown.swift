@@ -21,9 +21,10 @@ enum PricingPeriodCountdown {
         }
     }
 
-    /// 谷时是便宜时段，沿用价格灯的绿色语义；峰时与缺数据回归中性色。
+    /// Mini 条保持单色：谷时 / 峰时只靠文字区分，不再用绿色强调。
+    /// 红绿黄价格灯只留在「省钱灯」页里，配「省 / 中 / 贵」文字使用。
     static func periodColor(in snapshot: PricingSnapshot) -> Color {
-        quote(in: snapshot)?.kind == .offPeak ? EnergyVisualStyle.pricingGreen : .secondary
+        .secondary
     }
 
     /// 固定 8 位 `HH:MM:SS`；没有下一次变价时用等宽占位，避免布局跳动。

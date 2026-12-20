@@ -37,6 +37,15 @@ enum AccountVisibility {
         "qoder": "com.qodercn.app",
         "trae": "cn.trae.app",
         "grokbot": "com.anysphere.sand",
+        "antigravity": "com.google.antigravity",
+    ]
+
+    /// 同一个账户可能有第二个入口 App。Gemini 应用的额度与 Antigravity 的额度
+    /// 是两份独立的池子，所以不共用账户；这里只登记 Antigravity 自己的启动器。
+    /// 本机 `~/Applications/Antigravity 中文版.app` 的 bundle id 是
+    /// `local.zheng.antigravity.zhlauncher`，它启动的是 `/Applications/Antigravity.app`。
+    static let additionalClientBundleIdentifiers: [String: [String]] = [
+        "antigravity": ["local.zheng.antigravity.zhlauncher"],
     ]
 
     /// 没有登记桌面客户端的来源，走「未配置才隐藏」这一支。
@@ -52,7 +61,9 @@ enum AccountVisibility {
     ///   不是我们想要的效果。所以宁可留在这一支：未配置时隐藏，能读到时显示。
     ///   若将来确认用户常驻 ZCode 桌面 App，把它加进 `clientBundleIdentifiers`
     ///   即可，判据函数不用改。
-    static let unmanagedProviderIDs: [String] = ["deepseek", "zcode"]
+    ///   - `openai`：OpenAI API 平台余额（credit_grants），纯服务端 Key 读取，
+    ///     本机没有对应桌面 App；未配置 `openai.apiKey` 时隐藏，配置后常驻。
+    static let unmanagedProviderIDs: [String] = ["deepseek", "zcode", "openai"]
 
     static let autoHideDefaultsKey = "energy-auto-hide-inactive-accounts"
 

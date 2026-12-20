@@ -69,6 +69,212 @@ struct ResetRadarSnapshot {
 
     func usesOfficialConfirmation(now: Date) -> Bool { officialConfirmation(now: now) != nil }
 
+    /// 福利预测只认「额外发放可存储重置卡」的 banked 预告。它与公共额度重置
+    /// 用同一套时效与撤回规则，但两边互不清除：常规最新重置不能撤下卡预告，
+    /// 卡发放也不能撤下常规预告；未知类型一律不猜。
+    func bankedConfirmation(now: Date) -> ResetRadarSources.Primary.Scheduled? {
+        guard primaryIsFresh(now: now), let scheduled = primary?.data.scheduled_reset else { return nil }
+        if let status = scheduled.status?.lowercased(), !["scheduled", "announced", "pending"].contains(status) {
+            return nil
+        }
+        guard scheduled.reset_type == "banked",
+              let announced = ResetRadarSources.date(scheduled.announced_at),
+              announced <= now.addingTimeInterval(300),
+              let target = ResetRadarSources.date(scheduled.scheduled_for),
+              target > announced,
+              now <= target.addingTimeInterval(Self.officialGraceInterval) else { return nil }
+        // 同类发放完成即撤下；只看 banked，不把常规重置当成卡已发放。
+        if let latest = primary?.data.latest_reset, latest.reset_type == "banked",
+           let completed = ResetRadarSources.date(latest.announced_at), completed >= announced { return nil }
+        return scheduled
+    }
+
+    func usesBankedConfirmation(now: Date) -> Bool { bankedConfirmation(now: now) != nil }
+
+    /// 公开福利消息的统计口径：只用于说明「最近有没有消息」，
+    /// 不推算个人到账概率，也不把消息数当成发放次数。
+    struct BankedMessageStats: Equatable {
+        var latest: Date?
+        var count30d: Int
+    }
+
+    func bankedMessageStats(now: Date) -> BankedMessageStats {
+        var seen: Set<String> = []
+        var dates: [Date] = []
+        for event in archive?.events ?? [] where event.reset_type == "banked" {
+            let id = event.tweet_id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted,
+                  let at = ResetRadarSources.date(event.announced_at), at <= now else { continue }
+            dates.append(at)
+        }
+        // 归档缺失时退回主站最新一条 banked；它同样必须不是未来时间。
+        if dates.isEmpty, let latest = primary?.data.latest_reset, latest.reset_type == "banked",
+           let at = ResetRadarSources.date(latest.announced_at), at <= now {
+            dates.append(at)
+        }
+        let cutoff = now.addingTimeInterval(-30 * 86_400)
+        return BankedMessageStats(latest: dates.max(), count30d: dates.filter { $0 >= cutoff }.count)
+    }
+
+    /// 侧栏「重置预测 / 福利预测」两行的纯文本出口。视图只做排版，
+    /// 事件类型、窗口、时间、来源与数据状态都在这里确定，便于固定时钟回归。
+    struct RailForecast: Equatable {
+        enum Kind: String {
+            case publicReset = "重置预测"
+            case bankedReward = "福利预测"
+        }
+
+        let kind: Kind
+        /// 两行形态的右侧短值。
+        let value: String
+        /// 合成一行时用的最短值。
+        let compactValue: String
+        /// 悬停与辅助功能共用的完整说明。
+        let detail: String
+    }
+
+    func publicResetRailForecast(now: Date) -> RailForecast {
+        if let scheduled = officialConfirmation(now: now),
+           let target = ResetRadarSources.date(scheduled.scheduled_for) {
+            let due = target <= now
+            return RailForecast(
+                kind: .publicReset,
+                value: due ? "到点 · 待确认" : "预告 " + Self.railTime(target),
+                compactValue: due ? "到点待确认" : "预告" + Self.railDay(target),
+                detail: "公共额度重置预告 · \(ResetRadarSources.beijing(target))（北京时间）"
+                    + " · 来源 Codex Resets · " + (due ? "已到点，等待账户确认" : "待确认")
+                    + " · 实际到账以账户额度为准")
+        }
+        if let probability = rawProbability(now: now) {
+            let window = publicResetWindowLabel(now: now)
+            let shown = Self.railPercent(probability)
+            var detail = ["公共额度重置预测", "窗口 \(window)", "\(shown)%",
+                          "来源 \(probabilitySourceName(now: now))",
+                          "数据检查 \(ResetRadarSources.beijing(checkedAt))（北京时间）"]
+            if let pace48 = referenceProbability48h(now: now) {
+                detail.append("48h \(Self.railPercent(pace48))%（独立节奏模型）")
+            }
+            if let signal = commitmentSignal(now: now), let target = signal.target {
+                detail.append("承诺窗口至 \(ResetRadarSources.beijing(target))（北京时间）")
+            }
+            if let watch = activeWatch(now: now) {
+                detail.append("来源窗口「\(watch.forecast_window)」")
+            }
+            return RailForecast(kind: .publicReset,
+                                value: "\(window) · \(shown)%",
+                                compactValue: "\(shown)%",
+                                detail: detail.joined(separator: " · "))
+        }
+        if let watch = activeWatch(now: now) {
+            return RailForecast(
+                kind: .publicReset,
+                value: "观察中",
+                compactValue: "观察中",
+                detail: "公共重置观察 · 窗口「\(watch.forecast_window)」 · 预警截至 "
+                    + "\(ResetRadarSources.beijing(ResetRadarSources.date(watch.expires_at)))（北京时间）"
+                    + " · 来源 Codex Resets · 暂无有效概率")
+        }
+        if primaryIsFresh(now: now) {
+            return RailForecast(
+                kind: .publicReset,
+                value: "暂无预测",
+                compactValue: "暂无预测",
+                detail: "公共额度重置 · 已同步，暂无有效预告或概率 · 来源 Codex Resets"
+                    + " · 来源更新 \(ResetRadarSources.beijing(ResetRadarSources.date(primary?.meta.generated_at)))（北京时间）")
+        }
+        if primary != nil || reference != nil {
+            return RailForecast(kind: .publicReset, value: "数据已过期", compactValue: "已过期",
+                                detail: "公共额度重置 · 上次数据已超过 30 分钟，未用于当前预测"
+                                    + " · 最后检查 \(ResetRadarSources.beijing(checkedAt))（北京时间）")
+        }
+        return RailForecast(kind: .publicReset,
+                            value: errors.isEmpty ? "待同步" : "同步失败",
+                            compactValue: errors.isEmpty ? "待同步" : "失败",
+                            detail: errors.isEmpty ? "公共额度重置 · 等待首次同步"
+                                : "公共额度重置 · 同步失败：" + errors.joined(separator: "；"))
+    }
+
+    func bankedRewardRailForecast(now: Date) -> RailForecast {
+        if let scheduled = bankedConfirmation(now: now),
+           let target = ResetRadarSources.date(scheduled.scheduled_for) {
+            let due = target <= now
+            return RailForecast(
+                kind: .bankedReward,
+                value: due ? "到点 · 待确认" : "预告 " + Self.railTime(target),
+                compactValue: due ? "到点待确认" : "预告" + Self.railDay(target),
+                detail: "重置卡福利预告 · \(ResetRadarSources.beijing(target))（北京时间）"
+                    + " · 来源 Codex Resets · " + (due ? "已到点，等待确认" : "待确认")
+                    + " · 仅为公开预告，不代表个人已到账")
+        }
+        let stats = bankedMessageStats(now: now)
+        if primaryIsFresh(now: now) {
+            var detail = ["重置卡福利", "暂无预告"]
+            if let latest = stats.latest {
+                let days = max(0, Int(now.timeIntervalSince(latest) / 86_400))
+                detail.append("最近一次公开福利消息 \(ResetRadarSources.beijing(latest))（\(days) 天前）")
+                detail.append("近 30 天 \(stats.count30d) 条不同消息")
+            } else {
+                detail.append("近 30 天暂无公开福利消息")
+            }
+            detail.append("来源 Codex Resets")
+            detail.append("仅为公开消息，非个人到账；不推算个人概率，重置卡库存以账户实读为准")
+            return RailForecast(kind: .bankedReward, value: "暂无预告", compactValue: "暂无预告",
+                                detail: detail.joined(separator: " · "))
+        }
+        if primary != nil {
+            return RailForecast(kind: .bankedReward, value: "数据已过期", compactValue: "已过期",
+                                detail: "重置卡福利 · 上次数据已超过 30 分钟，未用于当前判断"
+                                    + " · 最后检查 \(ResetRadarSources.beijing(checkedAt))（北京时间）")
+        }
+        return RailForecast(kind: .bankedReward,
+                            value: errors.isEmpty ? "待同步" : "同步失败",
+                            compactValue: errors.isEmpty ? "待同步" : "失败",
+                            detail: errors.isEmpty ? "重置卡福利 · 等待首次同步"
+                                : "重置卡福利 · 同步失败：" + errors.joined(separator: "；"))
+    }
+
+    /// 概率行只写来源真实窗口：承诺信号有自己的截止窗口，不套 24h。
+    func publicResetWindowLabel(now: Date) -> String {
+        if commitmentProbability(now: now) != nil { return "承诺" }
+        if isAveraged(now: now) { return "双源24h" }
+        if usesReferenceProbability(now: now) { return "24h" }
+        if let watch = activeWatch(now: now) { return Self.hourWindowLabel(watch.forecast_window) }
+        return "窗口"
+    }
+
+    private static func hourWindowLabel(_ text: String) -> String {
+        let lower = text.lowercased()
+        if let range = lower.range(of: #"[0-9]+\s*(?:h|hours?|小时)"#, options: .regularExpression) {
+            let digits = String(lower[range].filter(\.isNumber))
+            if let hours = Int(digits) { return "\(hours)h" }
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "窗口" : trimmed
+    }
+
+    private static func railPercent(_ value: Double) -> String {
+        value == value.rounded() ? "\(Int(value))" : String(format: "%.1f", value)
+    }
+
+    private static let railTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "M/d HH:mm"
+        return formatter
+    }()
+
+    private static let railDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "M/d"
+        return formatter
+    }()
+
+    private static func railTime(_ date: Date) -> String { railTimeFormatter.string(from: date) }
+    private static func railDay(_ date: Date) -> String { railDayFormatter.string(from: date) }
+
     /// Compatibility entry point; a dated source announcement has no implied odds.
     func officialProbability(now: Date) -> Double? { nil }
 

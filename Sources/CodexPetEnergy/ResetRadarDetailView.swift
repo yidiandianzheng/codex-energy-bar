@@ -90,6 +90,8 @@ struct ResetRadarDetailView: View {
                     .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
             }
             sourceReadings(snapshot, now: now)
+            Divider().overlay(EnergyVisualStyle.hairline)
+            railForecastRows(snapshot, now: now)
             Text("本机检查：\(ResetRadarSources.beijing(snapshot.checkedAt)) · 北京时间")
                 .font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
             if !snapshot.errors.isEmpty {
@@ -142,6 +144,36 @@ struct ResetRadarDetailView: View {
         }
     }
 
+    /// 与侧栏两行同源：重置预测（公共额度）与福利预测（可存储重置卡）分开列示，
+    /// 个人周期、来源预告与模型预测不混成一个数字。
+    private func railForecastRows(_ snapshot: ResetRadarSnapshot, now: Date) -> some View {
+        let publicReset = snapshot.publicResetRailForecast(now: now)
+        let bankedReward = snapshot.bankedRewardRailForecast(now: now)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(publicReset.kind.rawValue).font(EnergyTypography.Detail.label)
+                Spacer(minLength: 8)
+                Text(publicReset.value).font(EnergyTypography.Detail.label).monospacedDigit()
+            }
+            Text(publicReset.detail)
+                .font(EnergyTypography.Detail.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline) {
+                Text(bankedReward.kind.rawValue).font(EnergyTypography.Detail.label)
+                Spacer(minLength: 8)
+                Text(bankedReward.value).font(EnergyTypography.Detail.label).monospacedDigit()
+            }
+            Text(bankedReward.detail)
+                .font(EnergyTypography.Detail.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("个人周额度与 5 小时窗口以账户实读为准；公共重置与重置卡福利都只表示公开信号。")
+                .font(EnergyTypography.Detail.caption)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
     private func sourceValue(_ value: Double?) -> String {
         guard let value else { return "暂无有效概率" }
         return value == value.rounded() ? "\(Int(value))%" : String(format: "%.1f%%", value)
@@ -162,6 +194,13 @@ struct ResetRadarDetailView: View {
                 RadarMessageRow(title: scheduled.reset_type == "banked" ? "重置卡预告" : "额度重置预告",
                     date: scheduled.announced_at, text: scheduled.text, translation: nil,
                     url: scheduled.source.url, explanation: snapshot.scheduleText(now: now))
+            }
+            if let banked = snapshot.bankedConfirmation(now: now) {
+                let target = ResetRadarSources.date(banked.scheduled_for)
+                RadarMessageRow(title: "重置卡福利预告", date: banked.announced_at, text: banked.text,
+                    translation: nil, url: banked.source.url,
+                    explanation: "福利预告：" + ResetRadarSources.beijing(target)
+                        + (target.map { $0 <= now } == true ? "，已到点待确认" : "，待确认"))
             }
             if let events = snapshot.archive?.events, !events.isEmpty {
                 ForEach(events.prefix(8)) { event in

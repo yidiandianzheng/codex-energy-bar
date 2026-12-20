@@ -222,6 +222,137 @@ enum ResetRadarSelfTest {
         snapshot.reference = decode(ResetReferenceForecast.self, commitmentJSON.replacingOccurrences(of: "\"target_at\":\"2026-10-13T20:00:00Z\"", with: "\"target_at\":null"))
         expect(snapshot.commitmentProbability(now: now) == 93, "a promise without a deadline remains a valid source signal")
         expect(snapshot.compactText(now: now) == "承诺预测 93% · codex-reset.com", "a windowless promise stays attributed to its source")
+
+        // ── 侧栏双预测：重置预测（公共额度）与福利预测（可存储重置卡）──
+        // 现场代码把 banked 预告挡在 officialConfirmation 之外，明明有卡预告却只能显示「暂无」。
+        let bankedScheduledJSON = #""scheduled_reset":{"status":"scheduled","scheduled_for":"2026-10-13T07:21:00Z","announced_at":"2026-10-13T07:00:00Z","reset_type":"banked","text":"Test banked","source":{"url":"https://x.com/example/status/2"}}"#
+        let bankedJSON = emptyJSON.replacingOccurrences(of: #""scheduled_reset":null"#, with: bankedScheduledJSON)
+        snapshot = ResetRadarSnapshot(primary: decode(ResetRadarSources.Primary.self, bankedJSON),
+                                      checkedAt: now, errors: [])
+        expect(snapshot.bankedConfirmation(now: now) != nil && snapshot.usesBankedConfirmation(now: now),
+               "a valid banked announcement is exposed separately from regular resets")
+        expect(snapshot.officialConfirmation(now: now) == nil && snapshot.scheduleText(now: now) == nil,
+               "a banked announcement must never masquerade as a public quota reset")
+        expect(snapshot.bankedRewardRailForecast(now: now).value == "预告 10/13 15:21",
+               "the welfare row shows the announced Beijing time")
+        expect(snapshot.bankedRewardRailForecast(now: now).detail.contains("Codex Resets")
+            && snapshot.bankedRewardRailForecast(now: now).detail.contains("不代表个人已到账"),
+               "welfare detail names the source and refuses a personal-arrival claim")
+        expect(snapshot.publicResetRailForecast(now: now).value == "暂无预测",
+               "a banked announcement does not become a public reset prediction")
+        expect(snapshot.bankedRewardRailForecast(now: now.addingTimeInterval(60)).value == "到点 · 待确认",
+               "a banked deadline becomes pending confirmation instead of a guaranteed credit")
+        expect(snapshot.bankedConfirmation(now: now.addingTimeInterval(1801)) == nil,
+               "expired source metadata removes the banked announcement")
+        expect(snapshot.bankedConfirmation(now: now.addingTimeInterval(3 * 3600)) == nil,
+               "a banked announcement more than two hours past its deadline is withdrawn")
+        for json in [
+            bankedJSON.replacingOccurrences(of: #""status":"scheduled""#, with: #""status":"cancelled""#),
+            bankedJSON.replacingOccurrences(of: #""status":"scheduled""#, with: #""status":"completed""#),
+            bankedJSON.replacingOccurrences(of: "2026-10-13T07:21:00Z", with: "unknown"),
+            bankedJSON.replacingOccurrences(of: "2026-10-13T07:00:00Z", with: "2026-10-13T07:30:00Z"),
+            bankedJSON.replacingOccurrences(of: #""latest_reset":null"#,
+                with: #""latest_reset":{"id":"banked-done","reset_type":"banked","announced_at":"2026-10-13T07:19:00Z","text":"Done","source":{}}"#),
+        ] {
+            snapshot.primary = decode(ResetRadarSources.Primary.self, json)
+            expect(snapshot.bankedConfirmation(now: now) == nil,
+                   "cancelled, completed, undated, future or already-granted banked announcements are withdrawn")
+        }
+        snapshot.primary = decode(ResetRadarSources.Primary.self, bankedJSON.replacingOccurrences(of: #""latest_reset":null"#,
+            with: #""latest_reset":{"id":"regular-done","reset_type":"regular","announced_at":"2026-10-13T07:19:00Z","text":"Done","source":{}}"#))
+        expect(snapshot.bankedConfirmation(now: now) != nil,
+               "a regular reset must not withdraw a banked reward announcement")
+        snapshot.primary = decode(ResetRadarSources.Primary.self, officialJSON.replacingOccurrences(of: #""latest_reset":null"#,
+            with: #""latest_reset":{"id":"banked-done","reset_type":"banked","announced_at":"2026-10-13T07:19:00Z","text":"Done","source":{}}"#))
+        expect(snapshot.officialConfirmation(now: now) != nil && snapshot.bankedConfirmation(now: now) == nil,
+               "a banked grant must not withdraw a public reset announcement")
+        snapshot.primary = decode(ResetRadarSources.Primary.self,
+            bankedJSON.replacingOccurrences(of: "banked", with: "promo"))
+        expect(snapshot.bankedConfirmation(now: now) == nil && snapshot.officialConfirmation(now: now) == nil,
+               "an unknown reset type is never guessed into either prediction")
+
+        // 没有银行预告时，福利行只按公开消息给日期、距今天数和 30 天去重条数。
+        let bankedArchiveJSON = #"""
+        {"events":[
+          {"tweet_id":"a","text":"banked a","announced_at":"2026-10-12T00:00:00Z","reset_type":"banked"},
+          {"tweet_id":"a","text":"banked a duplicate","announced_at":"2026-10-12T00:00:00Z","reset_type":"banked"},
+          {"tweet_id":"b","text":"banked b","announced_at":"2026-09-20T00:00:00Z","reset_type":"banked"},
+          {"tweet_id":"c","text":"future","announced_at":"2026-10-14T00:00:00Z","reset_type":"banked"},
+          {"tweet_id":"r","text":"regular","announced_at":"2026-10-12T00:00:00Z","reset_type":"regular"}
+        ]}
+        """#
+        snapshot = ResetRadarSnapshot(primary: decode(ResetRadarSources.Primary.self, emptyJSON),
+                                      archive: decode(ResetRadarSources.Archive.self, bankedArchiveJSON),
+                                      checkedAt: now, errors: [])
+        let stats = snapshot.bankedMessageStats(now: now)
+        expect(stats.latest == ResetRadarSources.date("2026-10-12T00:00:00Z") && stats.count30d == 2,
+               "public welfare stats deduplicate ids, exclude future times and other reset types")
+        let noBanked = snapshot.bankedRewardRailForecast(now: now)
+        expect(noBanked.value == "暂无预告" && noBanked.detail.contains("最近一次公开福利消息 10月12日 08:00")
+            && noBanked.detail.contains("（1 天前）") && noBanked.detail.contains("近 30 天 2 条不同消息")
+            && noBanked.detail.contains("仅为公开消息，非个人到账"),
+               "an empty welfare forecast explains the latest public message without inventing odds")
+        snapshot.archive = decode(ResetRadarSources.Archive.self, #"{"events":[]}"#)
+        expect(snapshot.bankedRewardRailForecast(now: now).detail.contains("近 30 天暂无公开福利消息"),
+               "no public welfare message stays an explicit unknown, not a fake zero-day prediction")
+        snapshot.archive = decode(ResetRadarSources.Archive.self, bankedArchiveJSON.replacingOccurrences(
+            of: "2026-10-12T00:00:00Z", with: "2026-08-01T00:00:00Z"))
+        expect(snapshot.bankedMessageStats(now: now).count30d == 1,
+               "messages older than 30 days fall out of the 30-day count but still date the latest message")
+
+        // 公共重置行的窗口与概率：来源给什么窗口就写什么窗口，绝不把承诺窗口套成 24h。
+        snapshot = ResetRadarSnapshot(primary: decode(ResetRadarSources.Primary.self, watchJSON),
+                                      checkedAt: now, errors: [])
+        expect(snapshot.publicResetRailForecast(now: now).value == "24h · 75%",
+               "a 24h source watch keeps its own window in the rail")
+        expect(snapshot.publicResetRailForecast(now: now).detail.contains("来源 Codex Resets")
+            && snapshot.publicResetRailForecast(now: now).detail.contains("数据检查"),
+               "the reset row detail keeps source and check time")
+        snapshot.primary = decode(ResetRadarSources.Primary.self,
+            watchJSON.replacingOccurrences(of: "next 24 hours", with: "next 48 hours"))
+        expect(snapshot.publicResetRailForecast(now: now).value == "48h · 75%",
+               "a 48h watch is never relabelled as 24h")
+        snapshot = ResetRadarSnapshot(primary: decode(ResetRadarSources.Primary.self, emptyJSON),
+            reference: decode(ResetReferenceForecast.self, referenceJSON), checkedAt: now, errors: [])
+        expect(snapshot.publicResetRailForecast(now: now).value == "24h · 45%",
+               "a reference-only reading shows its documented 24h value")
+        snapshot.primary = decode(ResetRadarSources.Primary.self, watchJSON)
+        snapshot.reference = decode(ResetReferenceForecast.self,
+            referenceJSON.replacingOccurrences(of: #""rounded_24h":45"#, with: #""rounded_24h":45,"rounded_48h":20"#))
+        expect(snapshot.publicResetRailForecast(now: now).value == "双源24h · 60%"
+            && snapshot.publicResetRailForecast(now: now).detail.contains("48h 20%"),
+               "an averaged 24h value is labelled as a computed dual-source reference")
+        snapshot = ResetRadarSnapshot(primary: decode(ResetRadarSources.Primary.self, emptyJSON),
+            reference: decode(ResetReferenceForecast.self, commitmentJSON), checkedAt: now, errors: [])
+        let commitmentRail = snapshot.publicResetRailForecast(now: now)
+        expect(commitmentRail.value == "承诺 · 93%",
+               "a commitment signal keeps its committed-window label")
+        expect(commitmentRail.detail.contains("48h 53%（独立节奏模型）")
+            && commitmentRail.detail.contains("承诺窗口至 10月14日 04:00"),
+               "the detail keeps the independent 48h value and the committed deadline")
+        snapshot = ResetRadarSnapshot(primary: decode(ResetRadarSources.Primary.self, emptyJSON),
+                                      checkedAt: now, errors: [])
+        expect(snapshot.publicResetRailForecast(now: now).value == "暂无预测",
+               "a synced empty source says no prediction rather than 0%")
+        snapshot.primary = decode(ResetRadarSources.Primary.self,
+            watchJSON.replacingOccurrences(of: ":75", with: ":0"))
+        snapshot.reference = nil
+        expect(snapshot.publicResetRailForecast(now: now).value == "24h · 0%",
+               "a real published 0% is shown as 0%, unlike missing data")
+        snapshot = ResetRadarSnapshot(primary: decode(ResetRadarSources.Primary.self, watchJSON),
+                                      checkedAt: now, errors: ["Codex Resets 消息暂不可用"])
+        expect(snapshot.publicResetRailForecast(now: now).value == "24h · 75%",
+               "a partial source failure keeps the valid prediction instead of blanking it")
+        snapshot = ResetRadarSnapshot(primary: nil, checkedAt: now, errors: ["Codex Resets 预警暂不可用"])
+        expect(snapshot.publicResetRailForecast(now: now).value == "同步失败"
+            && snapshot.bankedRewardRailForecast(now: now).value == "同步失败",
+               "a failed sync is shown as a data state, not as a zero probability")
+        snapshot = ResetRadarSnapshot(primary: decode(ResetRadarSources.Primary.self, emptyJSON),
+                                      checkedAt: now.addingTimeInterval(-1801), errors: [])
+        expect(snapshot.publicResetRailForecast(now: now).value == "数据已过期"
+            && snapshot.bankedRewardRailForecast(now: now).value == "数据已过期",
+               "an old snapshot expires after 30 minutes instead of renewing itself")
+
         expect(ResetRadarHTTP.retryDate("1200", now: now) == now.addingTimeInterval(1200), "Retry-After seconds are respected")
         expect(ResetRadarHTTP.retryDate("Tue, 13 Oct 2026 08:00:00 GMT", now: now) == ResetRadarSources.date("2026-10-13T08:00:00Z"), "Retry-After HTTP date is respected")
         expect(ResetRadarHTTP.retryDate("invalid", now: now) == now.addingTimeInterval(60), "invalid retry header uses minimum polling interval")

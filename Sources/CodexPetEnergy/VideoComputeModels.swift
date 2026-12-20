@@ -65,6 +65,8 @@ struct VideoBalance: Equatable {
     /// true 表示 `nextUpdateAt` 是推断值，UI 必须写「预计更新」并标注推断来源。
     var updateIsEstimated: Bool = false
     var membershipEndDay: String? = nil
+    /// 官网流水只支持按日推算，不为倒计时虚构精确时间。
+    var estimatedUpdateDay: String? = nil
 }
 
 struct VideoPlatformReading: Identifiable, Equatable {
@@ -88,6 +90,7 @@ struct VideoPlatformReading: Identifiable, Equatable {
     /// 仅指本次运行期间此平台成功读取余额的时间。
     var lastSuccessAt: Date? = nil
     var hasPartialFailure = false
+    var webVerifiedAt: Date? = nil
 
     var needsRecovery: Bool {
         state.message != nil || hasPartialFailure || (state.isUsable && quotes.contains { !$0.hasRate })
@@ -109,7 +112,7 @@ struct VideoPlatformReading: Identifiable, Equatable {
     var pointsText: String { VideoComputeText.points(balance?.points) }
     var balanceUnit: String { kind == .xinpianchang ? "创作币" : "积分" }
     var expiresText: String { VideoComputeText.expires(balance?.expiresAt) }
-    var updateText: String { VideoComputeText.update(balance?.nextUpdateAt) }
+    var updateText: String { balance?.estimatedUpdateDay ?? VideoComputeText.update(balance?.nextUpdateAt) }
 
     // MARK: 侧边条（rail）用的短标签与三态文案
 
@@ -127,26 +130,49 @@ struct VideoPlatformReading: Identifiable, Equatable {
     var railValueText: String {
         switch state {
         case .loading: "…"
-        case .failed: "失败"
+        case .failed: railFailureText
         case .unconfigured: "没充值"
         case .ok, .stale: VideoComputeText.points(balance?.points)
         }
     }
 
-    /// 仅显示已读取的时间。LibTV 会员有效期的来源精度为日。
+    /// 侧栏只有约 148 pt 宽，「失败」说不清下一步。这里把已能复现的原因压成
+    /// 四个字以内的短词；完整错误码、建议、上次成功与单源重试仍留在 help 和总览卡。
+    /// 认不出的原因继续用中性的「失败」，不猜成登录问题。
+    var railFailureText: String {
+        guard case .failed(let message) = state else { return "失败" }
+        let text = message.lowercased()
+        if text.contains("ret=1015") || text.contains("会话") { return "会话异常" }
+        if text.contains("upstream_error") || text.contains("服务返回异常")
+            || text.contains("服务忙") || text.contains("服务异常") { return "服务异常" }
+        if text.contains("超时") { return "超时" }
+        if text.contains("登录") || text.contains("凭据") { return "需登录" }
+        return "失败"
+    }
+
+    /// 侧栏只列积分相关日期，会员有效期不占行。
+    /// 读取失败 / 未配置时不再写「积分到期 未取得」，改成「上次成功 …」——
+    /// 定期检查里更有用的是「多久没成功了」，而不是一串未取得。
     var railDateLines: [String] {
-        guard kind != .xinpianchang else { return [] }
-        let snapshotBalance = showsData ? balance : nil
+        if !showsData {
+            return lastSuccessAt.map { ["上次成功 " + VideoComputeText.railDate($0)] } ?? []
+        }
+        if kind == .xinpianchang {
+            return webVerifiedAt.map { ["官网核对 " + VideoComputeText.railDate($0)] } ?? []
+        }
+        let snapshotBalance = balance
         let stale = state.name == "stale" ? "旧·" : ""
         var lines: [String] = []
-        if kind == .libtv, let day = snapshotBalance?.membershipEndDay {
-            lines.append(stale + "会员到期 " + day)
+        if let expiry = snapshotBalance?.expiresAt {
+            lines.append(stale + "积分到期 " + VideoComputeText.railDate(expiry))
         }
-        let expiry = snapshotBalance?.expiresAt.map(VideoComputeText.railDate)
-        lines.append(stale + "积分到期 " + (expiry ?? "未取得"))
         if let update = snapshotBalance?.nextUpdateAt {
             let label = snapshotBalance?.updateIsEstimated == true ? "预计更新 " : "额度更新 "
             lines.append(stale + label + VideoComputeText.railDate(update))
+        } else if let day = snapshotBalance?.estimatedUpdateDay {
+            lines.append(stale + "预计更新 " + day)
+        } else if kind == .xiaoyunque {
+            lines.append(stale + "额度更新 待确认")
         }
         return lines
     }
@@ -156,11 +182,18 @@ struct VideoPlatformReading: Identifiable, Equatable {
     var railDetailParts: [String] {
         switch state {
         case .loading: return ["正在读取"]
-        case .unconfigured(let message): return ["未配置（\(VideoComputeText.sanitize(message))）"]
-        case .failed(let message): return ["读取失败（\(VideoComputeText.sanitize(message))）"]
+        case .unconfigured(let message):
+            var parts = ["未配置（\(VideoComputeText.sanitize(message))）"]
+            if let last = lastSuccessAt { parts.append("上次成功 \(VideoComputeText.dateTime(last))") }
+            return parts
+        case .failed(let message):
+            var parts = ["读取失败（\(VideoComputeText.sanitize(message))）"]
+            if let last = lastSuccessAt { parts.append("上次成功 \(VideoComputeText.dateTime(last))") }
+            return parts
         case .ok, .stale:
             var parts = ["当前\(balanceUnit) \(pointsText)"]
-            if let day = balance?.membershipEndDay { parts.append("会员到期 " + day) }
+            if let day = balance?.estimatedUpdateDay { parts.append("预计更新 " + day + "（根据官网近两月订阅发放推算）") }
+            if let webVerifiedAt { parts.append("官网核对 " + VideoComputeText.railDate(webVerifiedAt) + "，非实时余额") }
             if let expiresAt = balance?.expiresAt {
                 parts.append("到期 \(VideoComputeText.dateTime(expiresAt))")
             }
@@ -504,6 +537,7 @@ enum VideoComputePayload {
         if let plan = platform.plan { item["plan"] = VideoComputeText.sanitize(plan) }
         if let balance = platform.balance { item["balance"] = balanceJSON(balance, now: now) }
         if let note = platform.note { item["note"] = VideoComputeText.sanitize(note) }
+        if let lastSuccessAt = platform.lastSuccessAt { item["lastSuccessAt"] = epoch(lastSuccessAt) }
         return item
     }
 
@@ -517,6 +551,7 @@ enum VideoComputePayload {
         if let message = platform.message ?? platform.state.message {
             item["message"] = VideoComputeText.sanitize(message)
         }
+        if let lastSuccessAt = platform.lastSuccessAt { item["lastSuccessAt"] = epoch(lastSuccessAt) }
         if let plan = platform.plan { item["plan"] = VideoComputeText.sanitize(plan) }
         if let points = platform.balance?.points {
             item["points"] = number(points)
@@ -533,6 +568,10 @@ enum VideoComputePayload {
             item["updateText"] = VideoComputeText.update(nextUpdateAt)
             item["updateCountdownText"] = VideoComputeText.countdown(to: nextUpdateAt, now: now)
             item["updateIsEstimated"] = platform.balance?.updateIsEstimated == true
+        }
+        if let day = platform.balance?.estimatedUpdateDay {
+            item["updateText"] = day
+            item["updateIsEstimated"] = true
         }
         // 摘要仍保留「还能跑多少分钟」这一核心信息，但不展开完整报价字段。
         item["quotes"] = platform.quotes.map { quote in
@@ -575,7 +614,7 @@ enum VideoComputePayload {
         // 小云雀取按近两月发放推算的时间（estimated = true），读不到就是 null。
         item["nextUpdateAt"] = epoch(balance.nextUpdateAt)
         item["updateIsEstimated"] = balance.updateIsEstimated
-        item["updateText"] = VideoComputeText.update(balance.nextUpdateAt)
+        item["updateText"] = balance.estimatedUpdateDay ?? VideoComputeText.update(balance.nextUpdateAt)
         item["updateCountdownText"] = balance.nextUpdateAt.map {
             VideoComputeText.countdown(to: $0, now: now) as Any
         } ?? NSNull()

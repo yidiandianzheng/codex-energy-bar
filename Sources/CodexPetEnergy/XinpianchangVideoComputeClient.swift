@@ -111,7 +111,8 @@ final class XinpianchangVideoComputeClient {
         guard let executableURL else {
             return Self.makeReading(credit: nil, state: .unconfigured(Self.missingCLIMessage), now: now)
         }
-        switch run(executableURL: executableURL) {
+        switch VideoBalanceCommand.run(executableURL: executableURL, arguments: ["credits", "balance", "--json"],
+                                       timeout: timeout) {
         case .output(let stdout, let stderr, let status):
             if status == 0, let credit = XinpianchangParsing.credit(from: stdout) {
                 return Self.makeReading(credit: credit, state: .ok, now: now)
@@ -119,6 +120,13 @@ final class XinpianchangVideoComputeClient {
             let state = XinpianchangParsing.failureState(from: stdout)
                 ?? XinpianchangParsing.failureState(from: stderr)
                 ?? .failed(status == 0 ? "Shotlab 余额无法解析" : "Shotlab 余额读取失败")
+            if Self.executableCandidates.contains(executableURL),
+               case .failed(let message) = state, message.contains("upstream_error"),
+               let wallet = VideoWebObservation.load()?.shotlab,
+               let key = VideoWebObservation.personalKey(tool: executableURL, kind: .xinpianchang),
+               let snapshot = wallet.fallback(for: key, now: now, failure: state) {
+                return snapshot
+            }
             return Self.makeReading(credit: nil, state: state, now: now)
         case .launchFailed:
             return Self.makeReading(credit: nil, state: .failed("Shotlab 无法启动"), now: now)
@@ -142,64 +150,5 @@ final class XinpianchangVideoComputeClient {
                                     plan: credit?.plan,
                                     balance: balance,
                                     note: VideoComputeText.xinpianchangNote)
-    }
-
-    // MARK: - CLI
-
-    private enum CLIOutcome {
-        case output(stdout: Data, stderr: Data, status: Int32)
-        case launchFailed
-        case missing
-        case timeout
-    }
-
-    private func run(executableURL: URL) -> CLIOutcome {
-        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else { return .missing }
-        let process = Process()
-        process.executableURL = executableURL
-        process.arguments = ["credits", "balance", "--json"]
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
-        let outputFD = stdout.fileHandleForReading.fileDescriptor
-        let errorFD = stderr.fileHandleForReading.fileDescriptor
-        guard fcntl(outputFD, F_SETFL, O_NONBLOCK) != -1,
-              fcntl(errorFD, F_SETFL, O_NONBLOCK) != -1 else { return .launchFailed }
-        do {
-            try process.run()
-        } catch {
-            return .launchFailed
-        }
-
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        var output = Data()
-        var errors = Data()
-        var chunk = [UInt8](repeating: 0, count: 16_384)
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            let running = process.isRunning
-            let hasOutput = Self.drain(outputFD, into: &output, buffer: &chunk)
-            let hasErrors = Self.drain(errorFD, into: &errors, buffer: &chunk)
-            if hasOutput || hasErrors { continue }
-            if !running {
-                return .output(stdout: output, stderr: errors, status: process.terminationStatus)
-            }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        if process.isRunning {
-            process.terminate()
-            Thread.sleep(forTimeInterval: 0.3)
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
-        return .timeout
-    }
-
-    /// 运行中交替排空两个管道，避免子进程写满任意一侧后堵住。只保留有限的 JSON 响应。
-    private static func drain(_ fd: Int32, into data: inout Data, buffer: inout [UInt8]) -> Bool {
-        let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
-        guard count > 0 else { return false }
-        let remaining = max(0, 256 * 1024 - data.count)
-        data.append(contentsOf: buffer.prefix(min(count, remaining)))
-        return true
     }
 }
