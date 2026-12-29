@@ -3,7 +3,7 @@ import SwiftUI
 extension BalanceReading {
     /// 精度较低的显示格式可能把低于提醒线的积分四舍五入到线上的整数。
     func formattedBalanceValue(_ text: String) -> String {
-        isCreditBalance ? CreditAlert.display(text, amount: numericValue) : text
+        balanceAlert?.display(text, amount: numericValue) ?? text
     }
 
     var displayValueText: String? { valueText.map(formattedBalanceValue) }
@@ -51,7 +51,7 @@ struct CompactAccountCell: View {
                     }
                     Text(valueText)
                         .font(EnergyTypography.Mini.value)
-                        .foregroundStyle(reading.hasLowCredits ? EnergyVisualStyle.railLowBalanceAccent : (isAvailable ? Color.primary : Color.secondary))
+                        .foregroundStyle(reading.hasLowBalance ? EnergyVisualStyle.railLowBalanceAccent : (isAvailable ? Color.primary : Color.secondary))
                         .lineLimit(1)
                         .minimumScaleFactor(isDense ? 0.65 : 0.85)
                 }
@@ -154,7 +154,7 @@ struct CompactAccountCell: View {
             // 的完整数字都不变，只把横条为窄行准备的 K / M 缩写还原成同值完整数字。
             let shared = formattedValue(for: reading, isDense: true)
             if let number = numeric, railIsAbbreviated(shared) {
-                return .number(railGrouped(number, keepsDecimal: false))
+                return .number(reading.formattedBalanceValue(railGrouped(number, keepsDecimal: false)))
             }
             return .number(shared)
         }

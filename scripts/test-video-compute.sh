@@ -11,6 +11,8 @@ MODULE_CACHE="${CODEX_PET_ENERGY_MODULE_CACHE:-$TEST_DIR/clang}"
 mkdir -p "$MODULE_CACHE"
 swiftc "${SWIFT_ARGS[@]}" -module-cache-path "$MODULE_CACHE" \
   "$ROOT_DIR/Sources/CodexPetEnergy/CreditAlert.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/VideoCreditConversion.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/VideoPlatformReferencePrice.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/VideoComputeModels.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/LibTVVideoComputeClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/XiaoyunqueVideoComputeParsing.swift" \

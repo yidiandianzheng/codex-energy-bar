@@ -3,10 +3,15 @@ set -euo pipefail
 
 ROOT_DIR="${0:A:h:h}"
 APP_NAME="算力环"
-BUILD_DIR="${CODEX_PET_ENERGY_BUILD_DIR:-$HOME/Library/Caches/CodexPetEnergy}"
+BUILD_DIR="${CODEX_PET_ENERGY_BUILD_DIR:-$HOME/Library/Caches/CodexPetEnergy/build.noindex}"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
 
 cd "$ROOT_DIR"
+INSTALL_APP="$HOME/Applications/$APP_NAME.app"
+if [[ -L "$APP_DIR" || "${APP_DIR:A}" == "${INSTALL_APP:A}" || "${APP_DIR:A}" == "${INSTALL_APP:A}/"* ]]; then
+    echo "构建目录不能指向安装版或符号链接，请另选 CODEX_PET_ENERGY_BUILD_DIR" >&2
+    exit 1
+fi
 CONFIGURATION="${CODEX_PET_ENERGY_BUILD_CONFIGURATION:-release}"
 case "$CONFIGURATION" in
     release) BUILD_ARGS=(-c release -j 1 --disable-index-store --build-system native) ;;
@@ -29,11 +34,31 @@ fi
 swift build "${BUILD_ARGS[@]}"
 BIN_DIR=$(swift build "${BUILD_ARGS[@]}" --show-bin-path)
 
-rm -rf "$APP_DIR"
+if [[ -e "$APP_DIR" ]]; then
+    # 重用输出目录时也保留上一次构建，防止误删安装版、其他应用或尚在运行的包。
+    [[ ! -L "$APP_DIR" && -d "$APP_DIR" && ! "$APP_DIR" -ef "$INSTALL_APP" &&
+       "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$APP_DIR/Contents/Info.plist")" == com.local.codex-pet-energy ]] ||
+        { echo "拒绝覆盖非构建包 $APP_DIR" >&2; exit 1; }
+    # macOS 上 +D 有部分匹配时也会返回 1，必须同时检查输出。
+    OPEN_STATUS=0
+    OPEN_FILES=$(/usr/sbin/lsof -nP -Fn +D "$APP_DIR" 2>&1) || OPEN_STATUS=$?
+    if [[ -n "$OPEN_FILES" || "$OPEN_STATUS" != 1 ]]; then
+        echo "旧构建仍在使用或状态无法确认，已保留 $APP_DIR" >&2
+        exit 1
+    fi
+    HISTORY="$BUILD_DIR/.build-history.noindex"
+    [[ ! -L "$HISTORY" ]] || { echo "备份目录不能指向符号链接" >&2; exit 1; }
+    mkdir -p "$HISTORY"
+    PREVIOUS="$(mktemp -d "$HISTORY/build-XXXXXXXX")/previous.bundle"
+    /bin/mv -n "$APP_DIR" "$PREVIOUS"
+    [[ ! -e "$APP_DIR" && -d "$PREVIOUS" ]] || { echo "旧构建备份未完成" >&2; exit 1; }
+fi
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_DIR/CodexPetEnergy" "$APP_DIR/Contents/MacOS/CodexPetEnergy"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$ROOT_DIR/Resources/VideoHeatSnapshot.json" "$APP_DIR/Contents/Resources/"
+/usr/bin/sqlite3 -bail "$APP_DIR/Contents/Resources/BreakKnowledge.sqlite" < "$ROOT_DIR/Resources/BreakKnowledge.sql"
+ditto "$ROOT_DIR/Resources/Sounds" "$APP_DIR/Contents/Resources/Sounds"
 cp "$ROOT_DIR/Resources/AppLogo.png" "$APP_DIR/Contents/Resources/AppLogo.png"
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 # 只随包交付当前版本标题下的首组变更条目。维护及现场核查记录保留在仓库。

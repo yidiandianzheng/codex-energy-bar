@@ -221,7 +221,7 @@ import Foundation
     // MARK: - 脱敏
 
     private static func checkSanitising(_ expect: (Bool, String) -> Void) {
-        expect(ReadOnlyPayloads.text("/Users/zheng/.codex/sessions/rollout.jsonl").contains("/Users/") == false,
+        expect(ReadOnlyPayloads.text("/Users/demo/.codex/sessions/rollout.jsonl").contains("/Users/") == false,
                "local paths never leave the process")
         expect(ReadOnlyPayloads.text("Authorization: Bearer sk-abc123").contains("sk-abc123") == false,
                "credential material is dropped")
@@ -235,7 +235,7 @@ import Foundation
                "an archive body keeps every byte, including the UTF-8 BOM")
         expect(ReadOnlyPayloads.redactedText(String(repeating: "x", count: 5_000)).count == 5_000,
                "export redaction has no length cap")
-        expect(ReadOnlyPayloads.redactedText("/Users/zheng/usage.csv").contains("/Users/") == false,
+        expect(ReadOnlyPayloads.redactedText("/Users/demo/usage.csv").contains("/Users/") == false,
                "an export body carrying a local path is still redacted")
         // CSV 的 BOM 会被 JSON 解析器吞掉，传输层按格式补回，且不能补成两个。
         expect(ReadOnlyPayloads.archiveText("date,source\r\n", format: "csv") == "\u{FEFF}date,source\r\n",
@@ -248,7 +248,7 @@ import Foundation
         expect(ReadOnlyPayloads.archiveBody(text: "date\r\n", format: "csv").count
                    == Data("date\r\n".utf8).count + 3,
                "the csv body on the wire is BOM plus payload")
-        let nested: [String: Any] = ["token": "abc", "nested": [["detail": "see /Volumes/SSD-1TB/private"],
+        let nested: [String: Any] = ["token": "abc", "nested": [["detail": "see /Volumes/demo/private"],
                                                                  ["api_key": "k"]],
                                      "keep": 1]
         let clean = ReadOnlyPayloads.sanitized(nested) as? [String: Any] ?? [:]

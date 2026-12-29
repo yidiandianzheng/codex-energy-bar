@@ -19,11 +19,12 @@ struct SideRailView: View {
     let showAccount: (String) -> Void
 
     var radarSnapshot: ResetRadarSnapshot? = nil
-    /// Codex 日期行下方的预测行：2 = 重置预测 / 福利预测各一行，1 = 合成一行双入口。
+    /// Codex 下方的预测行：2 = 重置预测 / 福利预测各一行，1 = 合成一行双入口。
     /// 行数由 `EnergyPanelLayout.railContent` 按屏高算出，视图不再自行测量。
     var radarForecastRows: Int = 0
     var showsCountdown = false
     var showRadar: () -> Void = {}
+    var showAG: () -> Void = {}
 
     var pricingSnapshot: PricingSnapshot? = nil
     var showsPricing = false
@@ -50,6 +51,7 @@ struct SideRailView: View {
                 .frame(height: EnergyPanelLayout.railDragHeight)
                 .background(PanelDragRegion())
 
+            if !readings.contains(where: { $0.id == BalanceReading.codexID }) { antigravityAlert }
             VStack(spacing: 0) {
                 ForEach(Array(readings.enumerated()), id: \.element.id) { index, reading in
                     SideRailRow(
@@ -62,12 +64,22 @@ struct SideRailView: View {
                         if index > 0 { separator }
                     }
                     if reading.id == BalanceReading.codexID {
+                        if inlineCountdown { forecastSection }
                         ForEach(reading.windows.prefix(codexResetRows)) { window in
                             codexResetRow(window, reading: reading)
                         }
-                        if radarForecastRows > 0 { radarForecastSection }
+                        if inlineCountdown && radarForecastRows >= 2 {
+                            TimelineView(.periodic(from: .now, by: 60)) { context in
+                                radarForecastRow(radarSnapshot?.bankedRewardRailForecast(now: context.date)
+                                                 ?? missingForecast(.bankedReward))
+                            }
+                            .frame(height: EnergyPanelLayout.railForecastHeight)
+                        } else if radarForecastRows > 0 && !inlineCountdown {
+                            forecastSection
+                        }
                         if resetCreditViewportRows > 0 { resetCreditSection(reading) }
                         if showsAPIBenefit { apiBenefitRow }
+                        antigravityAlert
                     }
                     if let rows = accountResetRows[reading.id], rows > 0 {
                         ForEach(Array(reading.windows.filter { $0.resetAt != nil }.prefix(rows))) { window in
@@ -82,6 +94,19 @@ struct SideRailView: View {
             pricingRow
             if let nightWatch { nightWatch.overlay(alignment: .top) { separator } }
             statusStrip
+        }
+    }
+
+    @ViewBuilder private var antigravityAlert: some View {
+        if let label = radarSnapshot?.ag.label(now, alertsOnly: true) {
+            Button(action: showAG) {
+                Label("反重力 " + label, systemImage: "exclamationmark.triangle.fill")
+                    .font(EnergyTypography.Mini.label).monospacedDigit()
+                    .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity).frame(height: EnergyPanelLayout.railStatusHeight)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(EnergyVisualStyle.railLowBalanceAccent))
+            }.buttonStyle(.plain).background(CompactActionRegion(target: .antigravityRadar))
+                .help("反重力全局重置概率超过 80%，查看预测与个人额度")
         }
     }
 
@@ -115,25 +140,39 @@ struct SideRailView: View {
         .accessibilityValue(value)
     }
 
-    /// Codex 日期行下方的两行预测。文字全部来自 `ResetRadarSnapshot` 的纯逻辑，
-    /// 视图只负责排版；60 秒定时重绘让休眠唤醒后过期的读数自动撤回，不新增任何请求。
-    private var radarForecastSection: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            let publicReset = radarSnapshot?.publicResetRailForecast(now: context.date)
-                ?? missingForecast(.publicReset)
-            let bankedReward = radarSnapshot?.bankedRewardRailForecast(now: context.date)
-                ?? missingForecast(.bankedReward)
-            if radarForecastRows >= 2 {
-                VStack(spacing: 0) {
-                    radarForecastRow(publicReset)
-                    radarForecastRow(bankedReward)
-                }
+    // 有预告时用第一条预测行承载倒计时。短屏没有预测行时仍由底栏兜底。
+    private var inlineCountdown: Bool { showsCountdown && radarForecastRows > 0 }
+    private var footerCountdown: Bool { showsCountdown && !inlineCountdown }
+
+    private var forecastSection: some View {
+        TimelineView(.periodic(from: .now, by: inlineCountdown || radarSnapshot?.alert(now: .now) != nil ? 1 : 60)) { context in
+            let forecast = radarSnapshot?.publicResetRailForecast(now: context.date) ?? missingForecast(.publicReset)
+            if inlineCountdown {
+                radarForecastRow(timedForecast(forecast, at: context.date))
             } else {
-                radarCombinedForecastRow(publicReset, bankedReward)
+                let reward = radarSnapshot?.bankedRewardRailForecast(now: context.date) ?? missingForecast(.bankedReward)
+                if radarForecastRows >= 2 {
+                    VStack(spacing: 0) {
+                        radarForecastRow(forecast)
+                        radarForecastRow(reward)
+                    }
+                } else {
+                    radarCombinedForecastRow(forecast, reward)
+                }
             }
         }
-        .frame(height: CGFloat(min(radarForecastRows, EnergyPanelLayout.railForecastMaxRows))
+        .frame(height: CGFloat(inlineCountdown ? 1 : min(radarForecastRows, EnergyPanelLayout.railForecastMaxRows))
                 * EnergyPanelLayout.railForecastHeight)
+    }
+
+    private func timedForecast(_ forecast: ResetRadarSnapshot.RailForecast, at date: Date)
+        -> ResetRadarSnapshot.RailForecast {
+        guard let snapshot = radarSnapshot, let remaining = snapshot.countdownValue(now: date) else { return forecast }
+        let percent = forecast.alert ? snapshot.alertPercentText(now: date) : snapshot.probability(now: date).map { "\($0)%" }
+        let value = [percent, remaining].compactMap { $0 }.joined(separator: "  ")
+        return .init(kind: .publicReset, value: value, compactValue: forecast.compactValue,
+                     detail: forecast.detail + " · " + snapshot.countdownLabel(now: date) + " " + remaining,
+                     alert: forecast.alert, alertText: value)
     }
 
     private func missingForecast(_ kind: ResetRadarSnapshot.RailForecast.Kind)
@@ -146,23 +185,36 @@ struct SideRailView: View {
     private func radarForecastRow(_ forecast: ResetRadarSnapshot.RailForecast) -> some View {
         Button { showRadar() } label: {
             HStack(spacing: 2) {
+                if forecast.alert {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(EnergyTypography.Icon.tiny)
+                        .accessibilityHidden(true)
+                }
                 Text(forecast.kind.rawValue)
                 Spacer(minLength: 1)
-                Text(forecast.value).monospacedDigit().layoutPriority(1)
+                Text(forecast.alert ? (forecast.alertText ?? forecast.value) : forecast.value)
+                    .monospacedDigit().layoutPriority(1)
+                    .fontWeight(forecast.alert ? .bold : .regular)
             }
             .font(EnergyTypography.Mini.unit)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(forecast.alert ? Color.white : Color.secondary)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .padding(.horizontal, EnergyPanelLayout.railContentInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                if forecast.alert {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(EnergyVisualStyle.railLowBalanceAccent)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(EnergyPressStyle())
         .frame(height: EnergyPanelLayout.railForecastHeight)
         .background(CompactActionRegion(target: .radar))
         .help(forecast.detail)
-        .accessibilityLabel(forecast.kind.rawValue + "，查看重置雷达")
+        .accessibilityLabel(forecast.kind.rawValue + (forecast.alert ? "提醒，" : "，") + "查看重置雷达")
         .accessibilityValue(forecast.detail)
     }
 
@@ -172,36 +224,56 @@ struct SideRailView: View {
         let detail = publicReset.detail + "；" + bankedReward.detail
         return Button { showRadar() } label: {
             HStack(spacing: 4) {
-                Text("重置")
-                    .font(EnergyTypography.Mini.caption)
-                    .foregroundStyle(.secondary)
-                Text(publicReset.compactValue)
-                    .font(EnergyTypography.Mini.unit)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Text("·")
-                    .font(EnergyTypography.Mini.caption)
-                    .foregroundStyle(.secondary)
-                Text("福利")
-                    .font(EnergyTypography.Mini.caption)
-                    .foregroundStyle(.secondary)
-                Text(bankedReward.compactValue)
-                    .font(EnergyTypography.Mini.unit)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Spacer(minLength: 0)
+                if publicReset.alert {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(EnergyTypography.Icon.tiny)
+                        .accessibilityHidden(true)
+                    Text("重置")
+                        .font(EnergyTypography.Mini.caption)
+                    Text(publicReset.alertText ?? publicReset.compactValue)
+                        .font(EnergyTypography.Mini.unit)
+                        .monospacedDigit().layoutPriority(1)
+                        .fontWeight(.bold)
+                    Spacer(minLength: 0)
+                } else {
+                    Text("重置")
+                        .font(EnergyTypography.Mini.caption)
+                        .foregroundStyle(.secondary)
+                    Text(publicReset.compactValue)
+                        .font(EnergyTypography.Mini.unit)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Text("·")
+                        .font(EnergyTypography.Mini.caption)
+                        .foregroundStyle(.secondary)
+                    Text("福利")
+                        .font(EnergyTypography.Mini.caption)
+                        .foregroundStyle(.secondary)
+                    Text(bankedReward.compactValue)
+                        .font(EnergyTypography.Mini.unit)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer(minLength: 0)
+                }
             }
+            .foregroundStyle(publicReset.alert ? Color.white : Color.secondary)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .padding(.horizontal, EnergyPanelLayout.railContentInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background {
+                if publicReset.alert {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(EnergyVisualStyle.railLowBalanceAccent)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(EnergyPressStyle())
         .frame(height: EnergyPanelLayout.railForecastHeight)
         .background(CompactActionRegion(target: .radar))
         .help(detail)
-        .accessibilityLabel("重置预测与福利预测，查看重置雷达")
+        .accessibilityLabel(publicReset.alert ? "重置概率提醒，查看重置雷达" : "重置预测与福利预测，查看重置雷达")
         .accessibilityValue(detail)
     }
 
@@ -216,6 +288,8 @@ struct SideRailView: View {
                 Text(label)
                 Spacer(minLength: 1)
                 Text(value).monospacedDigit().layoutPriority(1)
+                    .foregroundStyle(CreditAlert.lowPercent(window.remainingPercent)
+                                     ? EnergyVisualStyle.railLowBalanceAccent : Color.secondary)
             }
             .font(EnergyTypography.Mini.unit)
             .foregroundStyle(.secondary)
@@ -377,13 +451,18 @@ struct SideRailView: View {
     private var statusStrip: some View {
         let presentation = EnergyPanelLayout.railStatusStripPresentation(for: statusItemCount)
         return HStack(spacing: 0) {
+            if let alert = fallbackRadarAlert {
+                radarAlertChip(alert, presentation: presentation)
+                    .frame(maxWidth: .infinity)
+            }
             if showsFocus {
+                if fallbackRadarAlert != nil { verticalSeparator }
                 CompactFocusButton(state: focusState, settings: focusSettings,
                                    presentation: presentation, action: toggleFocus)
                     .frame(maxWidth: .infinity)
             }
-            if showsCountdown {
-                if showsFocus { verticalSeparator }
+            if footerCountdown {
+                if showsFocus || fallbackRadarAlert != nil { verticalSeparator }
                 CompactCountdownButton(snapshot: radarSnapshot, presentation: presentation,
                                        reservesTimeFirst: true, action: showRadar)
                     .frame(maxWidth: .infinity)
@@ -395,15 +474,51 @@ struct SideRailView: View {
         }
     }
 
+    /// 预测行因屏高不足被砍掉时，状态条兜底显示同一条高概率提醒，避免被账户行挤没。
+    private var fallbackRadarAlert: ResetRadarSnapshot.ResetAlert? {
+        guard radarForecastRows == 0 else { return nil }
+        return radarSnapshot?.alert(now: now)
+    }
+
+    private func radarAlertChip(_ alert: ResetRadarSnapshot.ResetAlert,
+                                presentation: EnergyPanelLayout.StatusStripItemStyle) -> some View {
+        Button { showRadar() } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(EnergyTypography.Icon.tiny)
+                    .accessibilityHidden(true)
+                Text(radarSnapshot?.alertPercentText(now: now) ?? "")
+                    .font(EnergyTypography.Mini.signal)
+                    .monospacedDigit().fixedSize()
+                if presentation == .full {
+                    Text("重置提醒").font(EnergyTypography.Mini.caption)
+                }
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(EnergyVisualStyle.railLowBalanceAccent))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(CompactActionRegion(target: .radar))
+        .help("重置概率超过 80%，单击查看重置雷达。实际到账以账户额度为准。")
+        .accessibilityLabel("重置概率提醒，查看重置雷达")
+        .accessibilityValue(radarSnapshot?.alertPercentText(now: now) ?? "")
+    }
+
     private var statusItemCount: Int {
         var count = 0
+        if fallbackRadarAlert != nil { count += 1 }
         if showsFocus { count += 1 }
-        if showsCountdown { count += 1 }
+        if footerCountdown { count += 1 }
         return count
     }
 
     private var hasStatusContent: Bool {
-        showsFocus || showsCountdown
+        fallbackRadarAlert != nil || showsFocus || footerCountdown
     }
 
     private var verticalSeparator: some View {
@@ -525,6 +640,7 @@ private struct SideRailRow: View {
         if let message = reading.stateMessage { parts.append(message) }
         let unit = CompactAccountCell.railValueDescription(for: reading)
         if !unit.isEmpty { parts.append(unit) }
+        if let hint = reading.balanceAlertHelp { parts.append(hint) }
         parts.append("单击打开\(reading.title)")
         return parts.joined(separator: "；")
     }
@@ -678,7 +794,7 @@ private struct RailVideoRow: View {
             if showsNumber {
                 Text(reading.railValueText)
                     .font(EnergyTypography.Mini.value)
-                    .foregroundStyle(CreditAlert.isLow(reading.currentPoints())
+                    .foregroundStyle(reading.hasLowPoints()
                                      ? EnergyVisualStyle.railLowBalanceAccent
                                      : (isStale ? Color.secondary : Color.primary))
                     .lineLimit(1)
@@ -703,11 +819,28 @@ private struct RailVideoRow: View {
 }
 
 /// 侧栏左侧打开方式菜单，右侧独立确认开关，两个区域不共享点击动作。
+private struct RailSleepCountdown: View {
+    let deadline: Date
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let seconds = max(0, Int(ceil(deadline.timeIntervalSince(context.date))))
+            let remaining = seconds >= 3600
+                ? String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+                : String(format: "%02d:%02d", seconds / 60, seconds % 60)
+            Text("眠 " + remaining).monospacedDigit()
+                .accessibilityLabel("距离 Mac 休眠还有 " + remaining)
+        }
+        .help("Mac 将在" + deadline.formatted(date: .abbreviated, time: .shortened) + "休眠，届时结束待命并暂停本机任务。")
+    }
+}
+
 struct RailNightWatchRow: View {
     let mode: NightWatchMode
     let isActive: Bool
     let confirmRemaining: Int
     let status: String?
+    var sleepDeadline: Date? = nil
+    var sleepProblem: String? = nil
     let chooseMode: () -> Void
     let toggle: () -> Void
     @State private var hoveringMode = false
@@ -722,10 +855,16 @@ struct RailNightWatchRow: View {
                 HStack(spacing: 3) {
                     Image(systemName: isActive ? "moon.fill" : "moon")
                         .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                    Text("AI 24h 待命")
-                    Spacer(minLength: 0)
-                    Text(mode == .visible ? "可视" : "熄屏").fontWeight(.medium)
-                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .medium))
+                    if let sleepDeadline {
+                        RailSleepCountdown(deadline: sleepDeadline)
+                    } else if sleepProblem != nil {
+                        Text("休眠未执行")
+                    } else {
+                        Text("AI 24h 待命")
+                        Spacer(minLength: 0)
+                        Text(mode == .visible ? "可视" : "熄屏").fontWeight(.medium)
+                    }
+                    Image(systemName: "chevron.down").font(EnergyTypography.Reminder.indicator)
                 }
                 .foregroundStyle(hoveringMode || isActive ? Color.primary : Color.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -733,9 +872,9 @@ struct RailNightWatchRow: View {
             }
             .onHover { hoveringMode = $0 }
             .background(CompactActionRegion(target: .nightWatchMode))
-            .accessibilityLabel("待命方式")
-            .accessibilityValue(mode.title)
-            .help([status, "当前" + mode.title + "，点击选择可视或熄屏。待命中切换到熄屏会请求显示器休眠。"]
+            .accessibilityLabel("待命方式与定时休眠")
+            .accessibilityValue(sleepProblem ?? sleepDeadline.map { mode.title + "，休眠时间 " + $0.formatted() } ?? mode.title)
+            .help([sleepProblem, status, "当前" + mode.title + "，点击切换待命方式、设置或取消定时休眠。右侧开关仅控制 AI 待命。"]
                 .compactMap { $0 }.joined(separator: " · "))
 
             Button(action: toggle) {
@@ -761,5 +900,186 @@ struct RailNightWatchRow: View {
         .minimumScaleFactor(0.9)
         .padding(.horizontal, EnergyPanelLayout.railContentInset)
         .frame(height: EnergyPanelLayout.railNightWatchHeight)
+    }
+}
+
+/// 仅用完整侧栏的账户和视频数据。余额区域展开侧栏，预告和概率各自进入对应雷达。
+struct RailGlanceView: View {
+    var finalCountdown: Bool = false
+    let readings: [BalanceReading]
+    let videos: [VideoPlatformReading]
+    let focus: WorkSessionState
+    let settings: WorkSessionSettings
+    let standby: NightWatchMode?
+    var sleepDeadline: Date? = nil
+    var sleepProblem: String? = nil
+    let expand: () -> Void
+    /// 76 pt 超 Mini 里没有预测行；高概率提醒用独立一行红底显示，点击仍走雷达页。
+    var radarSnapshot: ResetRadarSnapshot? = nil
+    var showRadar: () -> Void = {}
+    var showAG: () -> Void = {}
+
+    private struct Metric {
+        let title: String
+        let text: String
+        let stale: Bool
+        let low: Bool
+        let numeric: Bool
+
+        init(_ account: BalanceReading) {
+            title = account.title
+            if case .stale = account.state { stale = true } else { stale = false }
+            low = EnergyPanelLayout.railEmphasizesLowBalance(account)
+            switch CompactAccountCell.railValue(for: account) {
+            case .number(let value):
+                text = (CompactAccountCell.unitPrefix(for: account) ?? "") + value
+                numeric = true
+            case .message(let message):
+                text = message
+                numeric = false
+            }
+        }
+
+        init(_ video: VideoPlatformReading) {
+            title = video.railTitle
+            text = video.railValueText
+            if case .stale = video.state { stale = true } else { stale = false }
+            numeric = video.showsData
+            low = !stale && numeric && video.hasLowPoints()
+        }
+    }
+
+    var body: some View {
+        let codex = readings.first { $0.id == BalanceReading.codexID }
+        let metrics = readings.filter { $0.id != BalanceReading.codexID }.map(Metric.init) + videos.map(Metric.init)
+        VStack(spacing: 0) {
+            PanelDragMark()
+                .frame(height: EnergyPanelLayout.railDragHeight)
+                .background(PanelDragRegion())
+            // 额度和预告保持同组。独立处理展开手势，避免点倒计时时同时展开侧栏。
+            if let codex {
+                metricCell(Metric(codex), showRemaining: codex.percent != nil)
+                    .frame(height: EnergyPanelLayout.glanceRowHeight)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: expand)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { expand() }
+            }
+            glanceRadarAlert
+            VStack(spacing: 0) {
+                ForEach(Array(metrics.enumerated()), id: \.offset) { row, metric in
+                    metricCell(metric)
+                        .overlay(alignment: .top) {
+                            if row > 0 || codex != nil { Divider().padding(.horizontal, 8) }
+                        }
+                }
+                if focus.isActive {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        HStack(spacing: 3) {
+                            Text(focus.isPaused ? "暂停" : (focus.phase == .resting ? "休息" : (focus.isDeferred ? "稍后" : "专注")))
+                            Text(focus.remainingText(now: context.date, settings: settings))
+                                .monospacedDigit().fontWeight(.semibold)
+                        }
+                        .font(EnergyTypography.Mini.caption)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: EnergyPanelLayout.railStatusHeight)
+                    .overlay(alignment: .top) { Divider().padding(.horizontal, 8) }
+                }
+                if sleepDeadline != nil || sleepProblem != nil || standby != nil {
+                    Group {
+                        if let sleepDeadline { RailSleepCountdown(deadline: sleepDeadline) }
+                        else if let sleepProblem { Text("休眠未执行").help(sleepProblem) }
+                        else if let standby { Label(standby.title, systemImage: "moon.fill") }
+                    }
+                        .font(EnergyTypography.Mini.caption)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: EnergyPanelLayout.railStatusHeight)
+                        .overlay(alignment: .top) { Divider().padding(.horizontal, 8) }
+                }
+            }
+            .padding(.bottom, EnergyPanelLayout.glanceBottomInset)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: expand)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("超 Mini，展开完整侧栏")
+            .accessibilityAction { expand() }
+        }
+    }
+
+    // 每个平台单独保留一行，双高时两个入口都能点。
+    private var glanceRadarAlert: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            VStack(spacing: 0) {
+                if finalCountdown, let snapshot = radarSnapshot,
+                   let target = snapshot.countdownTarget(now: context.date), target > context.date {
+                    Button(action: showRadar) {
+                        HStack(spacing: 2) {
+                            Image(systemName: "timer").font(EnergyTypography.Reminder.timerIcon)
+                            Text(ResetRadarSnapshot.remainingTime(until: target, now: context.date))
+                                .font(EnergyTypography.Reminder.countdown).monospacedDigit()
+                        }
+                            .lineLimit(1).minimumScaleFactor(0.78)
+                            .frame(maxWidth: .infinity).frame(height: EnergyPanelLayout.railStatusHeight - 1)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(EnergyVisualStyle.reminderAccent.opacity(0.24)))
+                    }
+                    .buttonStyle(.plain).padding(.horizontal, 3)
+                    .frame(height: EnergyPanelLayout.railStatusHeight)
+                    .accessibilityLabel("Codex 预告倒计时")
+                    .accessibilityValue(snapshot.countdownValue(now: context.date) ?? "")
+                    .help("距离 Codex 全局重置预告截止，到账以账户为准")
+                }
+                if let value = radarSnapshot?.alertPercentText(now: context.date) {
+                    probabilityButton("重置预测 " + value, platform: "Codex", action: showRadar)
+                }
+                if let label = radarSnapshot?.ag.label(context.date, alertsOnly: true) {
+                    probabilityButton("反 " + label, platform: "反重力", action: showAG)
+                }
+            }
+        }
+    }
+
+    private func probabilityButton(_ text: String, platform: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text)
+                .font(EnergyTypography.Reminder.value).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.75)
+                .foregroundStyle(.white).padding(.horizontal, 2)
+                .frame(maxWidth: .infinity).frame(height: EnergyPanelLayout.railStatusHeight - 1)
+                .background(RoundedRectangle(cornerRadius: 5).fill(EnergyVisualStyle.railLowBalanceAccent))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(platform + "全局重置概率超过 80%，点击查看详情")
+        .accessibilityLabel(platform + "重置概率提醒")
+        .accessibilityValue(text)
+        .frame(height: EnergyPanelLayout.railStatusHeight).padding(.horizontal, 3)
+    }
+
+    private func metricCell(_ metric: Metric, showRemaining: Bool = false) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 2) {
+                Text(metric.title).lineLimit(1).minimumScaleFactor(0.8)
+                if metric.stale { Text("旧").font(EnergyTypography.Reminder.indicator).fixedSize() }
+            }
+            .font(EnergyTypography.Mini.caption)
+            .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                if showRemaining && metric.numeric {
+                    Text("剩余").font(EnergyTypography.Reminder.label).foregroundStyle(.secondary)
+                }
+                Text(metric.text)
+                    .font(metric.numeric ? EnergyTypography.Reminder.metric : EnergyTypography.Reminder.shortMetric)
+                    .monospacedDigit()
+                    .foregroundStyle(metric.stale || !metric.numeric ? Color.secondary :
+                        (metric.low ? EnergyVisualStyle.railLowBalanceAccent : Color.primary))
+            }
+            .lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
     }
 }

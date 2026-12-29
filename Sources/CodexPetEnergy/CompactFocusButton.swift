@@ -94,7 +94,7 @@ struct CompactFocusButton: View {
         if state.isPaused { return "已暂停" }
         switch state.phase {
         case .idle: return "开始"
-        case .working: return "专注"
+        case .working: return state.isDeferred ? "稍后" : "专注"
         case .resting: return "休息"
         }
     }
@@ -103,7 +103,7 @@ struct CompactFocusButton: View {
         if state.isPaused { return "已暂停" }
         switch state.phase {
         case .idle: return "专注 \(settings.workMinutes) 分钟"
-        case .working: return "专注中"
+        case .working: return state.isDeferred ? "稍后提醒" : "专注中"
         case .resting: return "休息"
         }
     }
@@ -118,7 +118,7 @@ struct CompactFocusButton: View {
     }
 
     private var helpText: String {
-        let base = "工作 \(settings.workMinutes) 分钟、休息 \(settings.breakMinutes) 分钟，循环进行；到点会响铃并弹出休息提醒。"
+        let base = "工作 \(settings.workMinutes) 分钟、休息 \(settings.breakMinutes) 分钟，循环进行；到点静音提醒休息。"
         let action: String
         if state.isPaused {
             action = "当前已暂停，点击继续。"
@@ -138,7 +138,7 @@ struct CompactFocusButton: View {
         if state.isPaused { return "已暂停，剩余 \(remaining)" }
         switch state.phase {
         case .idle: return "未开始，\(settings.workMinutes) 分钟一轮"
-        case .working: return "专注中，剩余 \(remaining)"
+        case .working: return state.isDeferred ? "稍后提醒，剩余 \(remaining)" : "专注中，剩余 \(remaining)"
         case .resting: return "休息中，剩余 \(remaining)"
         }
     }

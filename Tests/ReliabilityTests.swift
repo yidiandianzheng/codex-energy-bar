@@ -197,6 +197,29 @@ pump(0.05)
 stoppedMonitor.stop()
 pump(1.25)
 expect(stoppedFetches.count(.grokbot) == 1, "stopping monitor cancels scheduled reset recheck")
+// Keep the provider identity, rolling window and the raw threshold together.
+do {
+    let html = """
+    <section id="reset-board"><table>
+    <thead><tr><th>Service</th><th>Last global reset</th><th>24 h</th><th>48 h</th></tr></thead>
+    <tbody><tr data-provider="gemini"><td>Gemini</td><td>—</td><td>98%</td><td>99%</td></tr>
+    <tr data-provider="antigravity"><td>Antigravity</td><td>24.12.2026 22:53 UTC</td><td>80%</td><td>80.1%</td></tr>
+    </tbody></table><span class="rb-updated">Updated 26.12.2026 17:17 UTC</span></section>
+    """
+    let now = ResetRadarSources.date("2026-12-26T17:17:00Z")!
+    let parsed = AntigravityResetForecast.parse(payload(html))
+    expect(parsed?.updatedAt == now && parsed?.percent24 == 80 && parsed?.percent48 == 80.1, "use only Antigravity rolling forecasts")
+    expect(parsed?.lastReset == ResetRadarSources.date("2026-12-24T22:53:00Z"), "AG reset time in UTC")
+    expect(parsed?.alertPercent(now: now) == 80.1, "48h alone crosses threshold")
+    expect(AntigravityResetForecast.parse(payload(html.replacingOccurrences(of: "24 h", with: "48 h"))) == nil, "invalid hours rejected")
+    let missing = AntigravityResetForecast.parse(payload(html.replacingOccurrences(of: "80.1%", with: "—")))
+    expect(missing?.percent24 == 80 && missing?.percent48 == nil && missing?.alertPercent(now: now) == nil, "missing odds and exactly 80 do not alert")
+    let watch = #"{"data":{"active_watch":{"reset_chance_percent":93,"forecast_window":"next 24 hours","observed_at":"2026-12-26T17:16:00Z","expires_at":"2026-12-26T18:00:00Z","text":"Test","source":{}}},"meta":{"generated_at":"2026-12-26T17:17:00Z"}}"#
+    let primary = try? JSONDecoder().decode(ResetRadarSources.Primary.self, from: payload(watch))
+    let radar = ResetRadarSnapshot(primary: primary, checkedAt: now, errors: [], ag: .init(forecast: parsed))
+    expect(radar.alertRows(now: now).count == 2 && radar.ag.label(now)?.contains("48h") == true, "two independent alerts")
+    expect(radar.alertRows(now: now.addingTimeInterval(1801)).isEmpty, "stale sources cannot alert")
+}
 ResetRadarSelfTest.check(into: &failures)
 if failures.isEmpty { print("Reliability tests passed (\(checks) checks + radar regression suite; synthetic inputs only)") }
 else { print(failures.joined(separator: "\n")); exit(1) }

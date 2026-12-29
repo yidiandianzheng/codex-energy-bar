@@ -29,6 +29,7 @@ swiftc "${SWIFT_ARGS[@]}" -module-cache-path "$MODULE_CACHE" \
   "$ROOT_DIR/Sources/CodexPetEnergy/GrokBotBalanceClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/ResetRadarSources.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/ResetReferenceForecast.swift" \
+  "$ROOT_DIR/Sources/CodexPetEnergy/AntigravityResetForecast.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/ResetRadarSnapshot.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/ResetRadarClient.swift" \
   "$ROOT_DIR/Sources/CodexPetEnergy/ResetRadarSelfTest.swift" \

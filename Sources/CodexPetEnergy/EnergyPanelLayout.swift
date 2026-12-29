@@ -31,6 +31,16 @@ enum CompactPanelForm: String, CaseIterable, Identifiable {
     }
 }
 
+enum RailIdleDelay: Int, CaseIterable {
+    case five = 5, ten = 10, thirty = 30, never = 0
+    static let key = "energy-rail-idle-delay"
+    static func load(from defaults: UserDefaults) -> Self {
+        guard let seconds = defaults.object(forKey: key) as? Int else { return .five }
+        return Self(rawValue: seconds) ?? .five
+    }
+    var title: String { self == .never ? "不自动收起" : "\(rawValue) 秒" }
+}
+
 enum EnergyPanelLayout {
     /// Expanded dashboard. Every tab scrolls as a whole page, so this is the
     /// visible viewport rather than a content height: 540 pt keeps the account
@@ -79,6 +89,13 @@ enum EnergyPanelLayout {
     static let railWidth: CGFloat = 168
     static let railRowHeight: CGFloat = 26
     static let railDragHeight: CGFloat = 9
+    static let glanceWidth: CGFloat = 76
+    static let glanceRowHeight: CGFloat = 31
+    static let glanceBottomInset: CGFloat = 5
+    static func glanceHeight(items: Int, statusRows: Int, alertRows: Int = 0) -> CGFloat {
+        railDragHeight + CGFloat(items) * glanceRowHeight + glanceBottomInset
+            + CGFloat(statusRows + alertRows) * railStatusHeight
+    }
     static let railNightWatchHeight: CGFloat = 26
     static let railStatusHeight: CGFloat = 20
     /// 优惠单独一行，固定 20pt；未开启时留空，窗口高度不随开关变化。
@@ -147,7 +164,16 @@ enum EnergyPanelLayout {
         /// Codex 日期行下实际排下的预测行：2 = 两行，1 = 合成一行双入口，0 = 没有空间。
         var radarForecastRows: Int = 0
         var showsNightWatch = false
-        let size: CGSize
+        var size: CGSize
+        var isGlance = false
+
+        mutating func shorten(videoRows: Int, statusRows: Int, alertRows: Int = 0) {
+            let count = readings.count + videoRows
+            guard count > 0 else { return }
+            let height = EnergyPanelLayout.glanceHeight(items: count, statusRows: statusRows, alertRows: alertRows)
+            size = CGSize(width: EnergyPanelLayout.glanceWidth, height: min(height, size.height))
+            isGlance = true
+        }
     }
 
     /// `resetCreditCount` 为 0（没有可用卡或数量未知）时整段重置卡不占位；
@@ -177,8 +203,11 @@ enum EnergyPanelLayout {
             remaining -= railRowHeight
             visible.append(reading)
             if reading.id == BalanceReading.codexID {
-                // Codex 的优先级不变：先给重置卡行留 20pt，再排额度日期行，最后才是 API 行。
-                let availableBelowCodex = remaining
+                // 短屏先为其余低余额账户保留行高，避免置顶后附加信息挤掉告警。
+                let alerts = ordered.dropFirst().prefix {
+                    $0.id != BalanceProvider.doubao.id && railEmphasizesLowBalance($0)
+                }
+                let availableBelowCodex = max(0, remaining - CGFloat(alerts.count) * railRowHeight)
                 codexDateRows = min(codexDateCount,
                                     max(0, Int(floor((availableBelowCodex - railResetCreditHeight) / railDateHeight))))
                 let afterDates = availableBelowCodex - CGFloat(codexDateRows) * railDateHeight
@@ -188,7 +217,7 @@ enum EnergyPanelLayout {
                 let codexDetail = CGFloat(codexDateRows) * railDateHeight
                     + (showsReset ? railResetCreditHeight : 0) + (showsAPI ? railAPIBenefitHeight : 0)
                 detailHeight += codexDetail
-                remaining = afterDates - (showsReset ? railResetCreditHeight : 0) - (showsAPI ? railAPIBenefitHeight : 0)
+                remaining -= codexDetail
             } else if let desired = accountResetRowCounts[reading.id], desired > 0 {
                 let rows = min(desired, max(0, Int(floor(remaining / railDateHeight))))
                 accountResetRows[reading.id] = rows
@@ -244,18 +273,10 @@ enum EnergyPanelLayout {
         railRows(visibleAccounts: visibleAccounts, capacity: railRowCapacity(screenHeight: screenHeight))
     }
 
-    /// 低于该百分比的账户在竖条里标红并置顶；30 本身不算。
-    static let railLowPercentThreshold = 30
+    static let railLowPercentThreshold = CreditAlert.percentLimit
 
-    /// 积分看有效的绝对余额，百分比账户沿用原来的 30% 提醒线。
     static func railEmphasizesLowBalance(_ reading: BalanceReading) -> Bool {
-        if reading.isCreditBalance { return reading.hasLowCredits }
-        switch reading.state {
-        case .ok, .stale:
-            return reading.percent.map { $0 < railLowPercentThreshold } ?? false
-        case .failed, .unconfigured, .loading:
-            return false
-        }
+        reading.hasLowBalance
     }
 
     /// 读不到数的账户（失败 / 未配置）。这不是告警，是「需要用户处理」的状态，
@@ -267,12 +288,16 @@ enum EnergyPanelLayout {
         }
     }
 
-    /// 百分比告警、积分告警、问题状态、其余账户。只在同一告警单位内比较余量。
+    /// Codex 固定在首位，其余按百分比告警、金额告警、问题状态、普通账户排序。
     static func railOrderedReadings(_ readings: [BalanceReading]) -> [BalanceReading] {
         func order(_ reading: BalanceReading, index: Int) -> (Int, Double, Int) {
+            if reading.id == BalanceReading.codexID { return (-1, 0, index) }
             if reading.id == BalanceProvider.doubao.id { return (4, 0, index) }
             if railEmphasizesLowBalance(reading) {
-                if reading.isCreditBalance, let amount = reading.numericValue { return (1, amount, index) }
+                if reading.isCreditBalance || reading.id == "deepseek" {
+                    let yuan = reading.balanceAlert?.estimate(reading.numericValue) ?? reading.numericValue ?? 0
+                    return (1, yuan, index)
+                }
                 if let percent = reading.percent { return (0, Double(percent), index) }
             }
             return (railShowsProblemState(reading) ? 2 : 3, 0, index)

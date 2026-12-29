@@ -1,9 +1,10 @@
 import Foundation
+import CoreGraphics
 
 /// 专注倒计时：默认工作 45 分钟、休息 5 分钟，休息结束自动进入下一轮。
 ///
 /// 这里只放值逻辑（状态机 + 文本格式化 + 持久化），不碰 AppKit / SwiftUI，
-/// 因此可以单独编译做回归（见 `scripts/test-focus-timer.sh`）。响铃、休息卡片
+/// 因此可以单独编译做回归（见 `scripts/test-focus-timer.sh`）。休息提醒
 /// 等副作用由 `WorkSessionController` 负责，便于离线测试。
 enum WorkSessionPhase: String, Codable, Equatable {
     case idle
@@ -72,6 +73,9 @@ struct WorkSessionState: Equatable {
     static let postponeSeconds: TimeInterval = 300
     /// 迟到超过这个时长（睡觉、合盖、退出应用）只切状态，不响铃打扰。
     static let quietOverdue: TimeInterval = 120
+
+    /// 已完成一轮但推迟了提醒。复用原快照里的次数，旧版休息快照仍可恢复。
+    var isDeferred: Bool { phase == .working && postponesUsed > 0 }
 
     var isActive: Bool { phase != .idle }
 
@@ -163,16 +167,16 @@ struct WorkSessionEngine {
 
     /// 提前结束休息，直接进入下一轮工作。
     mutating func skipBreak(now: Date) -> [WorkSessionEvent] {
-        guard state.phase == .resting else { return [] }
+        guard state.phase == .resting || state.isDeferred else { return [] }
         beginWork(now: now)
         return [.skippedBreak]
     }
 
     /// 每轮休息只能推迟一次，避免一直推迟等于没有提醒。
     mutating func postponeBreak(now: Date) -> [WorkSessionEvent] {
-        guard state.phase == .resting, state.postponesUsed < 1 else { return [] }
-        let base = max(state.deadline ?? now, now)
-        state.deadline = base.addingTimeInterval(WorkSessionState.postponeSeconds)
+        guard state.phase == .resting, !state.isPaused, state.postponesUsed < 1 else { return [] }
+        state.phase = .working
+        state.deadline = now.addingTimeInterval(WorkSessionState.postponeSeconds)
         state.postponesUsed += 1
         return [.postponed(seconds: WorkSessionState.postponeSeconds)]
     }
@@ -184,9 +188,8 @@ struct WorkSessionEngine {
         let overdue = now.timeIntervalSince(deadline)
         switch state.phase {
         case .working:
-            state.completedRounds += 1
+            if !state.isDeferred { state.completedRounds += 1 }
             state.phase = .resting
-            state.postponesUsed = 0
             state.deadline = now.addingTimeInterval(settings.breakDuration)
             return [.workFinished(overdue: overdue)]
         case .resting:
@@ -210,6 +213,7 @@ struct WorkSessionEngine {
 /// 本机持久化：退出应用或重启后接着上一轮，而不是从 45 分钟重新开始。
 enum WorkSessionPersistence {
     static let snapshotKey = "energy-focus-session"
+    static let fishEnabledKey = "energy-focus-fish-enabled"
     static let rowVisibleKey = "energy-focus-row-enabled"
 
     struct Snapshot: Codable, Equatable {
@@ -263,5 +267,29 @@ enum WorkSessionPersistence {
     static func save(_ snapshot: Snapshot, defaults: UserDefaults) {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         defaults.set(data, forKey: snapshotKey)
+    }
+}
+
+/// 14 秒试演和实际休息使用同一时间轴。中段停在站稳的一帧，倒数 4 秒再接上退场。
+struct FishBreakTiming {
+    let elapsed: TimeInterval
+    let remaining: TimeInterval
+    var pose: TimeInterval {
+        if remaining < 4 { return min(14, 14 - max(0, remaining)) }
+        return min(10, max(0, elapsed))
+    }
+    var quiet: Bool { elapsed >= 10 && remaining >= 4 }
+}
+
+/// 全屏工作和全屏播放分开处理。仅使用前台应用的窗口矩形，不读取网页内容。
+enum RestPresentation {
+    static func shouldWait(app: String?, target: CGRect, windows: [CGRect]) -> Bool {
+        guard windows.contains(where: { $0.contains(target) }) else { return false }
+        // Chrome 的普通全屏工作区在屏幕上沿另有工具栏。隐藏工具栏的播放模式仍暂缓。
+        if app == "com.google.Chrome", windows.contains(where: {
+            abs($0.minY - target.minY) <= 3 && $0.width >= target.width * 0.95 &&
+            $0.height >= 60 && $0.height < target.height * 0.2 && $0.intersects(target)
+        }) { return false }
+        return true
     }
 }

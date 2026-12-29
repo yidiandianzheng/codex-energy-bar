@@ -154,7 +154,28 @@ extension BalanceReading {
         return creditUnits.contains(unitSuffix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
+    var balanceAlert: CreditAlert? {
+        if id == "deepseek" {
+            guard currency?.uppercased() == "CNY" || (currency == nil && unitPrefix == "¥") else { return nil }
+            return CreditAlert(below: 10)
+        }
+        return isCreditBalance ? CreditAlert.account(id) : nil
+    }
+
     var hasLowCredits: Bool {
-        isCreditBalance && isFresh() && CreditAlert.isLow(numericValue)
+        isCreditBalance && isFresh() && (balanceAlert?.isLow(numericValue) ?? (numericValue == 0))
+    }
+
+    var hasLowBalance: Bool {
+        guard case .ok = state else { return false }
+        if isCreditBalance { return hasLowCredits }
+        if id == "deepseek" { return isFresh() && balanceAlert?.isLow(numericValue) == true }
+        return CreditAlert.lowPercent(percent)
+    }
+
+    var balanceAlertHelp: String? {
+        guard isFresh(), let alert = balanceAlert else { return nil }
+        if id == "deepseek" { return "人民币余额低于 ¥10 标红" }
+        return alert.estimateText(numericValue)
     }
 }

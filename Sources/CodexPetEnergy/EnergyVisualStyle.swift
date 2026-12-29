@@ -1,6 +1,7 @@
 import SwiftUI
 
 enum EnergyVisualStyle {
+    static let reminderAccent = Color.orange
     static let compactCornerRadius: CGFloat = 10
     static let panelCornerRadius: CGFloat = 26
     static let cardCornerRadius: CGFloat = 16

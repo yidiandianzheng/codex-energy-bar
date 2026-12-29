@@ -303,9 +303,15 @@ enum RightClickSelfTest {
 
         // 独立 UserDefaults 域 + startsTimers:false：不读写用户偏好、不起定时器、不发网络请求。
         let suite = "com.local.codex-pet-energy.rc-selftest"
+        let fakeTimer = SystemSleepTimer(notifications: NotificationCenter(), addTimer: { _ in },
+            beginActivity: { {} }, requestSleep: { "测试禁止系统休眠" }, sleptSeconds: { 0 })
         let store = EnergyStore(defaults: UserDefaults(suiteName: suite)!, now: .now,
-                                startsTimers: false, nightWatch: NightWatchController())
+                                startsTimers: false, nightWatch: NightWatchController(battery: { .unavailable }),
+                                sleepTimer: fakeTimer)
         let controller = EnergyPanelController(store: store, refreshBalances: {}, refreshData: {})
+        // 离屏透明测试窗默认模拟正常上屏，另测 WindowServer 丢窗。
+        var onScreen = true
+        controller.windowOnScreen = { _ in onScreen }
         trace("控制器建好之后")
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
@@ -330,6 +336,7 @@ enum RightClickSelfTest {
         if startFocus.active { NSApp.deactivate() }
 
         var failures: [String] = []
+        ResetAlarmController.checkPanel(into: &failures)
         var totalPoints = 0, totalPops = 0
         var moreMenuDump: [String] = []
         var statusItemUnavailable = 0
@@ -616,16 +623,88 @@ enum RightClickSelfTest {
         // 但自测不许打扰用户，所以切回 compact 再验证「纯左键 = 显 / 隐」这条本身。
         controller.rcTestSetPage(form: .rail, mode: .compact)
         panel.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        for type in [NSEvent.EventType.rightMouseDown, .rightMouseUp, .leftMouseDown] {
+            PanelEventProbe.install(statusEvent(type, []))
+            controller.rcTestToggleVisibility()
+            PanelEventProbe.clear()
+            if !panel.isVisible {
+                failures.append("状态栏：\(type) 意外隐藏了浮窗")
+                panel.orderFrontRegardless()
+            }
+        }
+        recorder.captures.removeAll()
+        controller.rcTestShowMore()
+        if let menu = recorder.captures.last?.menu {
+            for title in ["检查更新与版本记录…", "意见反馈…"] {
+                guard let option = menu.item(withTitle: title), option.target === controller,
+                      let action = option.action, controller.responds(to: action) else {
+                    failures.append("菜单入口缺失或不可执行：\(title)")
+                    continue
+                }
+            }
+            if menu.items.contains(where: { $0.title.hasPrefix("隐藏浮窗") || $0.title == "退出算力环" }) {
+                failures.append("右键第一层可直接误选隐藏或退出")
+            }
+        } else { failures.append("未取得浮窗菜单") }
+        if let menu = recorder.captures.last?.menu {
+            func sleepOptions(_ menu: NSMenu?) -> NSMenu? {
+                menu?.items.first { $0.title.hasPrefix("定时休眠") }?.submenu
+            }
+            if let options = sleepOptions(menu), let two = options.items.firstIndex(where: { $0.title == "2 小时后休眠" }) {
+                options.performActionForItem(at: two)
+                if abs((store.sleepDeadline?.timeIntervalSinceNow ?? 0) - 7200) > 2 {
+                    failures.append("菜单设置两小时休眠未生效")
+                }
+                store.activate(.nightWatchMode)
+                if let modes = sleepOptions(recorder.captures.last?.menu), modes.items.first?.title == "取消定时休眠" {
+                    modes.performActionForItem(at: 0)
+                }
+                if store.sleepDeadline != nil { failures.append("待命菜单取消休眠未生效") }
+            } else { failures.append("缺少两小时定时休眠入口") }
+            controller.menuWillOpen(menu)
+            onScreen = false
+            controller.menuDidClose(menu)
+            controller.rcTestShowMore()
+            if recorder.captures.last?.menu.items.first?.title != "显示浮窗" {
+                failures.append("WindowServer 未上屏时菜单缺少显示浮窗")
+            }
+            PanelEventProbe.install(statusEvent(.leftMouseUp, []))
+            controller.rcTestToggleVisibility()
+            PanelEventProbe.clear()
+            if !panel.isVisible { failures.append("未上屏时点图标反而隐藏") }
+            onScreen = true
+            controller.menuWillOpen(menu)
+            panel.orderOut(nil)
+            controller.menuDidClose(menu)
+            if !panel.isVisible { failures.append("菜单意外带走浮窗，关闭时未立即恢复") }
+            controller.menuWillOpen(menu)
+            controller.menuDidClose(menu)
+            _ = controller.control(EnergyCLIRequest(command: "hide", value: nil))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+            if panel.isVisible { failures.append("菜单关闭后撤销了用户主动隐藏") }
+            controller.revealPanel()
+        }
         let visibleBefore = panel.isVisible
         recorder.captures.removeAll()
         PanelEventProbe.install(statusEvent(.leftMouseUp, [])); controller.rcTestToggleVisibility(); PanelEventProbe.clear()
         let visibleMiddle = panel.isVisible
+        controller.rcTestShowMore()
+        if recorder.captures.last?.menu.items.first?.title != "显示浮窗" {
+            failures.append("隐藏后菜单缺少首项显示浮窗")
+        }
+        recorder.captures.removeAll()
         PanelEventProbe.install(statusEvent(.leftMouseUp, [])); controller.rcTestToggleVisibility(); PanelEventProbe.clear()
         print("  纯左键显隐回归：\(visibleBefore) → \(visibleMiddle) → \(panel.isVisible)（应回到原值），期间误弹菜单 \(recorder.captures.count) 次")
-        if visibleBefore != panel.isVisible || !recorder.captures.isEmpty {
+        if visibleMiddle == visibleBefore || visibleBefore != panel.isVisible || !recorder.captures.isEmpty {
             failures.append("状态栏：纯左键显隐行为被改动带偏，或误弹了菜单")
         }
         if !panel.isVisible { panel.orderFrontRegardless(); panel.alphaValue = 0 }
+        panel.orderOut(nil)
+        controller.revealPanel()
+        if !panel.isVisible || !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(panel.frame) }) {
+            failures.append("找回后浮窗未在屏幕上显示")
+        }
+        panel.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
         print("  ⚠ 未进程内验证：NSStatusBarButton 的 sendAction(on:) 掩码是否真把右键送进 action；")
         print("     原因是往 NSControl 派发右键会进 AppKit 单元跟踪并卡死主线程（本机实测超时）。")
         print("     这一条需要用户真鼠标在菜单栏图标上右键一次确认。")

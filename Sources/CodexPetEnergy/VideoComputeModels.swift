@@ -109,7 +109,26 @@ struct VideoPlatformReading: Identifiable, Equatable {
         return points
     }
 
-    var pointsText: String { VideoComputeText.points(balance?.points) }
+    var personalConversion: VideoCreditConversion? = nil
+
+    static func alert(for id: String, personal: VideoCreditConversion?) -> CreditAlert? {
+        switch id {
+        case libtvID: return CreditAlert(below: 5_000)
+        case xiaoyunqueID: return CreditAlert(below: 1_500)
+        default:
+            guard let ratio = personal ?? VideoPlatformReferencePrice.forPlatform(id)?.ratio else { return nil }
+            return CreditAlert(paidCNY: ratio.paidCNY, points: ratio.receivedCredits)
+        }
+    }
+    var pointsAlert: CreditAlert? { Self.alert(for: kind.rawValue, personal: personalConversion) }
+    func hasLowPoints(at now: Date = .now) -> Bool {
+        pointsAlert?.isLow(currentPoints(at: now)) == true
+    }
+
+    var pointsText: String {
+        let text = VideoComputeText.points(balance?.points)
+        return pointsAlert?.display(text, amount: balance?.points) ?? text
+    }
     var balanceUnit: String { kind == .xinpianchang ? "创作币" : "积分" }
     var expiresText: String { VideoComputeText.expires(balance?.expiresAt) }
     var updateText: String { balance?.estimatedUpdateDay ?? VideoComputeText.update(balance?.nextUpdateAt) }
@@ -132,7 +151,7 @@ struct VideoPlatformReading: Identifiable, Equatable {
         case .loading: "…"
         case .failed: railFailureText
         case .unconfigured: "没充值"
-        case .ok, .stale: VideoComputeText.points(balance?.points)
+        case .ok, .stale: pointsText
         }
     }
 
@@ -208,7 +227,12 @@ struct VideoPlatformReading: Identifiable, Equatable {
     }
 
     var railHelpText: String {
-        (["视频算力 · \(railTitle)"] + railDetailParts).joined(separator: "，") + "。单击查看总览"
+        var parts = ["视频算力 · \(railTitle)"] + railDetailParts
+        if let amount = currentPoints(), let alert = pointsAlert {
+            if let estimate = alert.estimateText(amount) { parts.append(estimate) }
+            else { parts.append("低于 \(Int(alert.threshold)) 积分标红") }
+        }
+        return parts.joined(separator: "，") + "。单击查看总览"
     }
 
     var railAccessibilityValue: String { railDetailParts.joined(separator: "，") }
@@ -404,7 +428,7 @@ enum VideoComputeText {
         formatter.groupingSeparator = ","
         formatter.maximumFractionDigits = abs(value - rounded) < 0.05 ? 0 : 1
         let text = formatter.string(from: NSNumber(value: value)) ?? String(value)
-        return CreditAlert.display(text, amount: value)
+        return text
     }
 
     static func minutes(_ value: Double?) -> String {

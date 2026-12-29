@@ -12,6 +12,8 @@ enum SelfTest {
     static func run() -> Bool {
         defer { for name in suites { UserDefaults.standard.removePersistentDomain(forName: name) }; suites = [] }
         var failures: [String] = []
+        RingAudioSelfTest.check(into: &failures)
+        ResetAlarmSelfTest.check(into: &failures)
         ResetRadarSelfTest.check(into: &failures)
         ControlSelfTest.check(into: &failures)
         UpgradeSelfTest.check(into: &failures)

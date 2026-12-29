@@ -312,7 +312,9 @@ struct VideoBudgetView: View {
     }
 
     private func detail(_ row: VideoBudgetRow) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let alert = VideoPlatformReading.alert(for: row.platformID, personal: ratios[row.platformID])
+        let balance = row.currentBalance.map(value) ?? "—"
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 Text("\(modelTitle(row)) · \(spec(row))").font(EnergyTypography.Detail.section)
                 Button("价格对比测试…") { comparing = row }
@@ -326,8 +328,8 @@ struct VideoBudgetView: View {
                 }
             }
             HStack {
-                Text("余额 \(CreditAlert.display(row.currentBalance.map(value) ?? "—", amount: row.currentBalance)) \(row.unit)")
-                    .foregroundStyle(CreditAlert.isLow(row.currentBalance) ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
+                Text("余额 \(alert?.display(balance, amount: row.currentBalance) ?? balance) \(row.unit)")
+                    .foregroundStyle(alert?.isLow(row.currentBalance) == true ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                 Text("·   首轮后 \(row.remaining.map(value) ?? "—") \(row.unit)")
                 if let balance = row.currentBalance, balance > 0, let total = row.firstRound, total <= balance {
                     Text("·   首轮占 \((total / balance).formatted(.percent.precision(.fractionLength(0))))")

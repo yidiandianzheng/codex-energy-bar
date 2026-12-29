@@ -121,9 +121,10 @@ final class NightWatchController {
     }
 
     /// 由应用时钟周期性调用：插电或高于阈值时继续，低电量时自动退出。
+    var lowBatteryReading: Int? { battery().lowBatteryPercent(threshold: Self.lowBatteryPercent) }
+
     func checkBattery(now: Date) {
-        guard isActive,
-              let percent = battery().lowBatteryPercent(threshold: Self.lowBatteryPercent) else { return }
+        guard isActive, let percent = lowBatteryReading else { return }
         stop(autoStoppedPercent: percent, now: now)
     }
 

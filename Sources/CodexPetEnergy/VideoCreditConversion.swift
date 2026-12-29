@@ -20,6 +20,7 @@ struct VideoCreditConversion: Codable, Equatable {
 }
 
 enum VideoCreditConversionStore {
+    static let didSave = Notification.Name("video-credit-conversions-saved")
     typealias Ratios = [String: VideoCreditConversion]
 
     private struct Problem: LocalizedError {
@@ -63,6 +64,7 @@ enum VideoCreditConversionStore {
 
     static func save(_ ratios: Ratios, replacing expected: Ratios) throws {
         try save(ratios, to: location(), replacing: expected)
+        NotificationCenter.default.post(name: didSave, object: nil)
     }
 
     static func save(_ ratios: Ratios, to file: URL, replacing expected: Ratios? = nil) throws {

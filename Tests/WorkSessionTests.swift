@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 var failures: [String] = []
 func check(_ condition: Bool, _ message: String) { if !condition { failures.append(message) } }
@@ -71,11 +72,17 @@ var postponing = WorkSessionEngine()
 _ = postponing.start(now: t0)
 _ = postponing.tick(now: t0.addingTimeInterval(45 * 60))
 let postpone = postponing.postponeBreak(now: t0.addingTimeInterval(45 * 60))
-check(postpone == [.postponed(seconds: 300)], "postpone extends the break by five minutes")
-check(postponing.state.deadline == t0.addingTimeInterval(50 * 60 + 300), "postponed deadline moves five minutes later")
+check(postpone == [.postponed(seconds: 300)], "postpone defers the reminder for five minutes")
+check(postponing.state.isDeferred && postponing.state.deadline == t0.addingTimeInterval(50 * 60), "dismiss and remind in five minutes")
 check(postponing.state.postponesUsed == 1, "postpone is recorded")
 check(postponing.postponeBreak(now: t0.addingTimeInterval(45 * 60)).isEmpty, "only one postpone per break")
-_ = postponing.tick(now: t0.addingTimeInterval(55 * 60 + 300))
+check(postponing.tick(now: t0.addingTimeInterval(50 * 60 - 1)).isEmpty, "no early reminder")
+let due = t0.addingTimeInterval(50 * 60)
+check(postponing.tick(now: due) == [.workFinished(overdue: 0)], "the reminder returns")
+check(postponing.state.completedRounds == 1 && postponing.state.phase == .resting, "postpone is not a second round")
+check(postponing.state.remainingText(now: due, settings: settings) == "05:00", "full break after postponement")
+check(postponing.postponeBreak(now: due).isEmpty, "second reminder cannot be postponed again")
+_ = postponing.tick(now: t0.addingTimeInterval(55 * 60))
 check(postponing.state.phase == .working && postponing.state.postponesUsed == 0, "the next break can be postponed again")
 
 // 10. 重置保留已完成轮数
@@ -251,6 +258,71 @@ let dayShare = styleShare(at: noon, seed: 7)
 check((dayShare[.sharp] ?? 0) > 0.25, "daytime leans sharp")
 check(abs(dayShare.values.reduce(0, +) - 1) < 0.001, "weights always pick exactly one style")
 
+// 同一时间轴应能在 14 秒预览和真实休息间切换，停舞期间不循环刷新。
+let quiet = FishBreakTiming(elapsed: 150, remaining: 150)
+check(quiet.quiet && quiet.pose == 10, "steady rest pose")
+check(FishBreakTiming(elapsed: 298, remaining: 2).pose == 12, "wave before returning")
+check(FishBreakTiming(elapsed: 300, remaining: 0).pose == 14, "exit ends at deadline")
+for frame in 0...420 {
+    let t = Double(frame) / 30
+    check(abs(FishBreakTiming(elapsed: t, remaining: 14 - t).pose - t) < 0.0001, "preview timeline")
+}
+var deferred = WorkSessionEngine(settings: WorkSessionSettings(workMinutes: 25, breakMinutes: 10))
+_ = deferred.start(now: t0)
+_ = deferred.tick(now: t0.addingTimeInterval(1500))
+_ = deferred.postponeBreak(now: t0.addingTimeInterval(1530))
+check(deferred.state.deadline == t0.addingTimeInterval(1830), "five minutes from the actual click")
+_ = deferred.pause(now: t0.addingTimeInterval(1540))
+_ = deferred.resume(now: t0.addingTimeInterval(1600))
+_ = deferred.tick(now: t0.addingTimeInterval(1890))
+check(deferred.state.deadline == t0.addingTimeInterval(2490), "full custom break after deferred pause")
+check(deferred.state.completedRounds == 1, "custom round counted once")
+let desktop = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+let toolbar = CGRect(x: 0, y: 0, width: 2560, height: 115)
+check(RestPresentation.shouldWait(app: "com.google.Chrome", target: desktop, windows: [desktop]), "fullscreen playback defers")
+check(!RestPresentation.shouldWait(app: "com.google.Chrome", target: desktop, windows: [toolbar, desktop]), "visible Chrome toolbar allows work reminder")
+check(RestPresentation.shouldWait(app: "com.apple.iWork.Keynote", target: desktop, windows: [desktop]), "slideshow defers")
+check(!RestPresentation.shouldWait(app: nil, target: desktop, windows: [desktop.offsetBy(dx: 2560, dy: 0)]), "other display is independent")
+// 来源、检索、无重复和断点恢复。预览与换题分开核对。
+let tips = BreakKnowledge.bundled
+check(tips.count >= 42 && tips.allSatisfy(\.usable), "all bundled facts are readable and sourced")
+check(tips.filter(\.surprising).count >= 20, "surprising topics")
+check(Set(tips.map(\.id)).count == tips.count, "unique lesson IDs")
+check(tips.contains { $0.matches("蛋白质 鸡蛋") }, "search multiple words")
+check(tips.contains { $0.matches("青菜") && $0.detail.contains("300") }, "vegetables")
+check(tips.contains { $0.matches("反常识 钠") }, "counterintuitive fact")
+let deckDefaults = UserDefaults(suiteName: "fish-unit." + UUID().uuidString)!
+let study = BreakDeck(defaults: deckDefaults)
+let sample = BreakDeck()
+var ids = Set<String>()
+var previous = ""
+for round in 1...max(1, tips.count) {
+    let chosen = study.pick(from: tips, round: round)
+    check(ids.insert(chosen.id).inserted, "no duplicates before exhaustion")
+    check(study.pick(from: tips, round: round) == chosen, "same after deferral")
+    _ = sample.pick(from: tips, round: 0, next: true)
+    check(BreakDeck(defaults: deckDefaults).pick(from: tips, round: round) == chosen, "same after restart and preview")
+    previous = chosen.id
+}
+let newTip = study.pick(from: tips, round: tips.count + 1)
+check(newTip.id != previous, "no repeat at cycle boundary")
+let changed = study.pick(from: tips, round: tips.count + 1, next: true)
+check(changed.id != newTip.id && study.pick(from: tips, round: tips.count+1) == changed, "manual choice sticks")
+check(study.pick(from: [], round: 0) == .fallback, "missing data is safe")
+deckDefaults.removeObject(forKey:"energy-rest-knowledge-v1")
+if let tip = tips.first {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("local.json")
+    let extra = BreakTip(id: "new", topic: "营养", surprising: false, title: "测试增补", detail: tip.detail,
+                         explanation: tip.explanation, reviewed: tip.reviewed, sources: tip.sources)
+    try! JSONEncoder().encode([tip, extra, extra, BreakTip.fallback]).write(to: url)
+    check(BreakKnowledge.load(extra: url) == tips + [extra], "local additions validated and deduplicated")
+    try! Data("bad data".utf8).write(to: url)
+    check(BreakKnowledge.load(extra: url) == tips, "bad extra does not block bundled lessons")
+}
+check(!allLines.contains { $0.contains("效率回来 50%") || $0.contains("腰椎压力翻倍") }, "no unsupported claims")
 if failures.isEmpty {
     print("WorkSessionTests: PASS")
     exit(0)

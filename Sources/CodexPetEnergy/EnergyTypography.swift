@@ -3,6 +3,26 @@ import SwiftUI
 /// Semantic type roles at size level 1. EnergyPanelLayout scales the whole panel once.
 /// Components select a role; new sizes and weights belong here, not in individual views.
 enum EnergyTypography {
+    enum Reminder {
+        static let icon = Font.title
+        static let heading = Font.title2
+        static let caption = Font.caption
+        static let callout = Font.callout
+        static let headline = Font.headline
+        static let body = Font.body
+        static let tipTitle = Font.system(size: 23, weight: .semibold)
+        static let tipDetail = Font.system(size: 17, weight: .medium)
+        static let explanation = Font.system(size: 15)
+        static let countdown = Font.system(size: 12, weight: .bold, design: .rounded)
+        static let radarTitle = Font.system(size: 18, weight: .bold)
+        static let indicator = Font.system(size: 8, weight: .medium)
+        static let timerIcon = Font.system(size: 10, weight: .medium)
+        static let value = Font.system(size: 11, weight: .bold)
+        static let label = Font.system(size: 10)
+        static let metric = Font.system(size: 14, weight: .semibold, design: .rounded)
+        static let shortMetric = Font.system(size: 11, weight: .semibold, design: .rounded)
+    }
+
     enum Mini {
         /// Mini 条是「扫一眼」的表面，字号整体比详情页小一档：
         /// 标题 9.5、数值 17、单位 11，三行合计约 39 pt，塞得进 50 pt 的行高。

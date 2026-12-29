@@ -957,7 +957,7 @@ private func testRailPresentation() {
           "ok 但缺数值也不填 0")
 
     // 文案出口脱敏：上游意外带出的路径或凭据形状不能进 help / 无障碍。
-    let leaky = railReading("libtv", kind: .libtv, state: .failed("请求 /Users/zheng/token=abc 失败"), points: nil)
+    let leaky = railReading("libtv", kind: .libtv, state: .failed("请求 /Users/demo/token=abc 失败"), points: nil)
     check(!leaky.railHelpText.contains("/Users/") && !leaky.railHelpText.contains("token="),
           "rail 文案不带本机路径与凭据")
 
@@ -1026,11 +1026,23 @@ private func testScopedMonitor() {
 
 private func testLowCreditHighlight() {
     for kind in VideoPlatformKind.allCases {
-        var reading = railReading(kind.rawValue, kind: kind, state: .ok, points: 299.99)
-        func isLow() -> Bool { CreditAlert.isLow(reading.currentPoints(at: now)) }
-        check(isLow() && reading.railValueText == "<300", "低余额进位时显示低于提醒线：\(kind)")
-        reading.balance?.points = 300
-        check(!isLow(), "300 不标红：\(kind)")
+        let limit: Double
+        switch kind {
+        case .libtv: limit = 5000
+        case .xiaoyunque: limit = 1500
+        case .xinpianchang: limit = 50 * 2500.0 / 188
+        }
+        var reading = railReading(kind.rawValue, kind: kind, state: .ok, points: limit - 0.001)
+        func isLow() -> Bool { reading.hasLowPoints(at: now) }
+        check(isLow(), "低于各自提醒线：\(kind)")
+        if kind != .xinpianchang { check(reading.railValueText.hasPrefix("<"), "千分位进位：\(kind)") }
+        reading.balance?.points = limit
+        check(!isLow(), "刚好等于阈值不标红：\(kind)")
+        reading.personalConversion = VideoCreditConversion(paidCNY: 50, receivedCredits: 100)
+        reading.balance?.points = 100
+        check(isLow() == (kind != .xinpianchang), "个人换算覆盖参考价，固定积分线优先：\(kind)")
+        reading.balance?.points = 99.99
+        check(isLow(), "个人折算低于50元：\(kind)")
         reading.balance?.points = 0
         check(isLow(), "真实零余额标红：\(kind)")
         reading.balance?.expiresAt = now

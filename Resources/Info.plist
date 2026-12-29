@@ -17,9 +17,15 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.5.32</string>
+	<string>1.5.48</string>
 	<key>CFBundleVersion</key>
-	<string>132</string>
+	<string>157</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>通过本机“邮件”将 Codex 重置预告发给你设置的两个邮箱。</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>在 iCloud 中为算力环创建专用提醒列表，写入重置预告并在撤销时更新对应提醒。</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>在算力环专用列表中同步重置提醒。</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>

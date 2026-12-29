@@ -32,8 +32,10 @@ enum PanelMenuPresenter {
         NSMenu.popUpContextMenu(menu, with: event, for: view)
     }
 
-    /// 「更多」按钮：在标题栏按钮下方定点弹出。
+    /// 用屏幕坐标独立弹出，避免系统将菜单与非激活浮窗编入同一窗口组。
     static var popUpAt: (_ menu: NSMenu, _ point: CGPoint, _ view: NSView) -> Void = { menu, point, view in
-        menu.popUp(positioning: nil, at: point, in: view)
+        guard let window = view.window else { return }
+        let screenPoint = window.convertPoint(toScreen: view.convert(point, to: nil))
+        menu.popUp(positioning: nil, at: screenPoint, in: nil)
     }
 }

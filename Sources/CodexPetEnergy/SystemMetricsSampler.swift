@@ -416,7 +416,7 @@ final class SystemMetricsSampler {
         displayNameByPath = displayNameByPath.filter { live.contains($0.value) }
     }
 
-    private func listPIDs() -> [pid_t] {
+    func listPIDs() -> [pid_t] {
         var capacity = 512
         while true {
             var buffer = [pid_t](repeating: 0, count: capacity)
@@ -431,7 +431,7 @@ final class SystemMetricsSampler {
         }
     }
 
-    private func readRusage(_ pid: pid_t) -> rusage_info_v6? {
+    func readRusage(_ pid: pid_t) -> rusage_info_v6? {
         var usage = rusage_info_v6()
         // C 侧的第三个形参是 `rusage_info_t *`（指向结构体缓冲区的指针），
         // Swift 里把结构体自身的地址按指针类型改写一次传进去。
@@ -449,7 +449,7 @@ final class SystemMetricsSampler {
         return String(cString: buffer)
     }
 
-    private func readProcessName(_ pid: pid_t) -> String? {
+    func readProcessName(_ pid: pid_t) -> String? {
         // proc_name 的缓冲长度是 2*MAXCOMNAME+1，MAXCOMNAME 没导入 Swift，按头文件取 65。
         var buffer = [CChar](repeating: 0, count: 65)
         guard proc_name(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }

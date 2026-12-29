@@ -11,6 +11,19 @@ final class EnergyStore: ObservableObject {
     @Published private(set) var mode: EnergyPanelMode = .compact
     /// Mini 的形态：横条或贴边竖条。语义仍是 compact，不是新的页面模式。
     @Published private(set) var panelForm: CompactPanelForm
+    @Published private(set) var railCondensed = false
+    var railIdleDelay: RailIdleDelay { RailIdleDelay.load(from: defaults) }
+    var canAutoCondenseRail: Bool {
+        startsTimers && mode == .compact && panelForm == .rail && railIdleDelay != .never
+    }
+    func setRailDelay(_ delay: RailIdleDelay) {
+        defaults.set(delay.rawValue, forKey: RailIdleDelay.key)
+        setRailCondensed(false)
+    }
+    func setRailCondensed(_ condensed: Bool) {
+        let next = condensed && mode == .compact && panelForm == .rail && railIdleDelay != .never
+        if railCondensed != next { railCondensed = next }
+    }
     /// Account shown on the 账户 page; the 总览 table switches it before jumping in.
     @Published private(set) var selectedAccountID: String
     @Published private(set) var lastQuotaUpdate: Date?
@@ -37,7 +50,13 @@ final class EnergyStore: ObservableObject {
     func beginVideoComputeRefresh() { refreshingVideoPlatforms = Set(VideoPlatformKind.allCases) }
 
     func applyVideoCompute(_ snapshot: VideoComputeSnapshot, refreshing: Set<VideoPlatformKind> = []) {
-        videoCompute = snapshot
+        var annotated = snapshot
+        if startsTimers, let ratios = try? VideoCreditConversionStore.load() {
+            for i in annotated.platforms.indices {
+                annotated.platforms[i].personalConversion = ratios[annotated.platforms[i].id]
+            }
+        }
+        videoCompute = annotated
         refreshingVideoPlatforms = refreshing
     }
 
@@ -60,13 +79,23 @@ final class EnergyStore: ObservableObject {
             let rows = antigravity.windows.filter { $0.resetAt != nil }.count
             if rows > 0 { accountResetRows[antigravity.id] = rows }
         }
-        return EnergyPanelLayout.railContent(readings: accounts, videoRows: video.count,
-            screenHeight: screenHeight, resetCreditCount: resetCredits?.availableCount ?? 0,
+        let radarNow = startsTimers ? Date() : clockNow
+        let agHigh = radarSnapshot?.ag.label(radarNow, alertsOnly: true) != nil
+        let reserved = agHigh ? EnergyPanelLayout.railStatusHeight : 0
+        var layout = EnergyPanelLayout.railContent(readings: accounts, videoRows: video.count,
+            screenHeight: screenHeight - reserved, resetCreditCount: resetCredits?.availableCount ?? 0,
             apiBenefitRegistered: APIBenefitSnapshot.stored(in: defaults) != nil,
             codexDateCount: codex?.windows.count ?? 0,
             videoDateCount: video.reduce(0) { $0 + $1.railDateLines.count },
             accountResetRowCounts: accountResetRows,
             forecastRowCount: EnergyPanelLayout.railForecastMaxRows, includeNightWatch: true)
+        layout.size.height += reserved
+        if railCondensed {
+            layout.shorten(videoRows: video.count,
+                           statusRows: (isNightWatchActive || sleepStatus != nil ? 1 : 0) + (focusState.isActive ? 1 : 0),
+                           alertRows: (radarSnapshot?.alertRows(now: radarNow).count ?? 0) + (finalRadarCountdown ? 1 : 0))
+        }
+        return layout
     }
 
     /// 今日用量（本机差值累计，见 DailyUsage.swift）。
@@ -77,6 +106,7 @@ final class EnergyStore: ObservableObject {
     @Published private(set) var clockNow: Date
     @Published private(set) var refreshingBalanceIDs: Set<String> = []
     private var clockTimer: AnyCancellable?
+    private var conversionObserver: AnyCancellable?
     private var lastQuotaAttempt: Date?
     private let startsTimers: Bool
 
@@ -111,16 +141,52 @@ final class EnergyStore: ObservableObject {
     private var lastNightWatchAutoStop: Date?
     private var nightWatchConfirmTask: Task<Void, Never>?
     private let nightWatch: NightWatchController
+    private let sleepTimer: SystemSleepTimer
+    @Published private(set) var sleepDeadline: Date?
+    @Published private(set) var sleepProblem: String?
+    var sleepStatus: String? {
+        if let sleepProblem { return sleepProblem }
+        guard let sleepDeadline else { return nil }
+        let time = sleepDeadline.formatted(date: .omitted, time: .shortened)
+        return (Calendar.current.isDateInTomorrow(sleepDeadline) ? "明天 " : "") + time + " 休眠"
+    }
 
-    /// 专注倒计时：工作 45 分钟 → 休息 5 分钟，到点响铃并弹出休息提醒。
+    func scheduleSleep(minutes: Int) {
+        cancelNightWatchConfirmation()
+        guard nightWatch.lowBatteryReading == nil else {
+            sleepTimer.cancel()
+            sleepProblem = "电量过低，请接电后设置休眠"
+            return
+        }
+        sleepTimer.schedule(minutes: minutes)
+    }
+    /// 只在更新启动的这一刻读取交接值，普通启动不恢复旧定时器。
+    func resumeSleepOnUpdate(_ handoff: String?) {
+        guard let handoff, sleepDeadline == nil, nightWatch.lowBatteryReading == nil else { return }
+        let fields = handoff.split(separator: ",")
+        guard fields.count == 2, let issued = Double(fields[0]), let deadline = Double(fields[1]),
+              (0...60).contains(Date().timeIntervalSince1970 - issued),
+              deadline > issued + 60 else { return }
+        sleepTimer.schedule(at: Date(timeIntervalSince1970: deadline))
+    }
+
+    func cancelSleep() {
+        sleepTimer.cancel()
+        sleepProblem = nil
+    }
+
+    /// 专注倒计时：工作 45 分钟 → 休息 5 分钟，到点静音提醒。
     @Published private(set) var focusState = WorkSessionState()
     @Published private(set) var focusSettings = WorkSessionSettings.default
     /// Mini 条是否保留专注行。默认显示，可在「更多」关闭。
     @Published private(set) var showsFocusRow: Bool
     private let workSession: WorkSessionController
 
+    @Published var showsAntigravityRadar = false
     @Published private(set) var radarSnapshot: ResetRadarSnapshot?
     @Published private(set) var isRefreshingRadar = false
+    @Published var radarRefreshQueuedUntil: Date?
+    var requestRadarRefresh: () -> Void = {}
     @Published private(set) var showsResetCountdown = false
     /// 模型榜（OpenRouter 全量 + 四榜计算；抓取失败保留缓存快照）。
     @Published private(set) var leaderboardSnapshot: LeaderboardSnapshot?
@@ -149,8 +215,14 @@ final class EnergyStore: ObservableObject {
     private let systemSampler = SystemMetricsSampler()
     /// 面板当前是否在屏（隐藏 / 收起时为 false）；与「停在系统页」两个条件都成立才采样。
     private var isSystemPageVisible = true
+    lazy var ringAudio = RingAudio(defaults: defaults)
+    lazy var resetAlarm = ResetAlarmController(defaults: defaults, audio: ringAudio)
+    @Published private(set) var finalRadarCountdown = false
     private var countdownVisibilityTimer: AnyCancellable?
-    func beginRadarRefresh() { isRefreshingRadar = true }
+    func beginRadarRefresh() {
+        radarRefreshQueuedUntil = nil
+        isRefreshingRadar = true
+    }
     func applyRadar(_ snapshot: ResetRadarSnapshot) {
         radarSnapshot = snapshot
         isRefreshingRadar = false
@@ -162,7 +234,15 @@ final class EnergyStore: ObservableObject {
     }
 
     func updateCountdownVisibility(now: Date = .now) {
-        let visible = radarSnapshot?.countdownTarget(now: now) != nil
+        let target = radarSnapshot?.countdownTarget(now: now)
+        let visible = target != nil
+        let remaining = target?.timeIntervalSince(now) ?? 0
+        let final = remaining > 0 && remaining <= 10800
+        if finalRadarCountdown != final { finalRadarCountdown = final }
+        if startsTimers {
+            if let radarSnapshot { resetAlarm.update(radarSnapshot, now: now) }
+            ringAudio.tick(target: target, now: now, alarmRinging: resetAlarm.ringing(at: now))
+        }
         if showsResetCountdown != visible { showsResetCountdown = visible }
         if !visible { countdownVisibilityTimer = nil }
     }
@@ -408,6 +488,10 @@ final class EnergyStore: ObservableObject {
         syncAutoHideFromDefaults()
         clockNow = now
         if isNightWatchActive { nightWatch.checkBattery(now: now) }
+        if sleepDeadline != nil, nightWatch.lowBatteryReading != nil {
+            sleepTimer.cancel()
+            sleepProblem = "电量过低，已取消定时休眠"
+        }
         updateNightWatchNotice()
         pricingSnapshot = PricingEngine.snapshot(at: now, catalog: .builtIn)
         rollDailyUsageIfNeeded(now: now)
@@ -514,6 +598,7 @@ final class EnergyStore: ObservableObject {
 
     func shutdownNightWatch(completion: (() -> Void)? = nil) {
         cancelNightWatchConfirmation()
+        sleepTimer.shutdown()
         nightWatch.shutdown(completion: completion)
     }
 
@@ -644,6 +729,17 @@ final class EnergyStore: ObservableObject {
         defaults.set(enabled, forKey: WorkSessionPersistence.rowVisibleKey)
     }
 
+    var restAnchor: (() -> CGRect?)? {
+        get { workSession.restAnchor }
+        set { workSession.restAnchor = newValue }
+    }
+    var usesFishBreak: Bool { workSession.usesFishBreak }
+    var danceTitle: String? { workSession.danceTitle }
+    var fishBreakVisible: Bool { workSession.fishBreakVisible }
+    var fishBreakPreview: Bool { workSession.fishBreakPreview }
+    func toggleFishBreak() { workSession.toggleFishBreak() }
+    func previewFishBreak() { workSession.previewFishBreak() }
+
     var focusRemainingText: String { workSession.remainingText }
 
     private func syncFocus() {
@@ -710,11 +806,20 @@ final class EnergyStore: ObservableObject {
     }
 
     func setMode(_ mode: EnergyPanelMode) {
+        if mode == .radar && self.mode != mode {
+            let now = Date()
+            showsAntigravityRadar = radarSnapshot?.ag.label(now, alertsOnly: true) != nil
+                && radarSnapshot?.alert(now: now) == nil
+        }
         if EnergyPanelMode.intelModes.contains(mode) {
             if lastIntelMode != mode { lastIntelMode = mode }
             defaults.set(mode.rawValue, forKey: Self.lastIntelModeDefaultsKey)
         }
-        if self.mode != mode { self.mode = mode }
+        if self.mode != mode {
+            // 先切到详情，避免超 Mini 抢先触发一次 168 点侧栏展开动画。
+            self.mode = mode
+            setRailCondensed(false)
+        }
         // 进出系统页即启停采样；离开时保留最后一份快照，回来先看到旧读数再被刷新。
         syncSystemSampling()
     }
@@ -728,6 +833,7 @@ final class EnergyStore: ObservableObject {
     /// 切换 Mini 形态；窗口尺寸与位置由控制器随后重算，这里只负责状态与持久化。
     func setPanelForm(_ form: CompactPanelForm) {
         guard panelForm != form else { return }
+        setRailCondensed(false)
         panelForm = form
         form.save(defaults: defaults)
     }
@@ -801,6 +907,7 @@ final class EnergyStore: ObservableObject {
 
     init(defaults: UserDefaults = .standard, now: Date = .now, startsTimers: Bool = true,
          nightWatch: NightWatchController? = nil,
+         sleepTimer: SystemSleepTimer? = nil,
          workSession: WorkSessionController? = nil) {
         self.defaults = defaults
         self.grokResetTracker = GrokResetTracker(defaults: defaults)
@@ -808,10 +915,11 @@ final class EnergyStore: ObservableObject {
         // 自检 / 快照只构造状态，不写用户数据目录（沿用临时的 UserDefaults suite）。
         self.insightsController = UsageInsightsController(persists: startsTimers)
         self.nightWatch = nightWatch ?? NightWatchController()
+        self.sleepTimer = sleepTimer ?? SystemSleepTimer()
         // 自检 / 快照只构造状态，不发声、不弹休息卡片。
         self.workSession = workSession ?? WorkSessionController(
             defaults: defaults, now: now,
-            playsSound: startsTimers, showsBreakCard: startsTimers
+            showsBreakCard: startsTimers
         )
         self.showsFocusRow = defaults.object(forKey: WorkSessionPersistence.rowVisibleKey) as? Bool ?? true
         self.panelForm = CompactPanelForm.load(defaults: defaults)
@@ -829,7 +937,16 @@ final class EnergyStore: ObservableObject {
             self.nightWatch.setMode(selected)
         }
         self.nightWatch.onChange = { [weak self] in self?.syncNightWatch() }
+        self.sleepTimer.beforeSleep = { [weak self] in self?.stopNightWatch() }
+        self.sleepTimer.onChange = { [weak self] in
+            guard let self else { return }
+            self.sleepDeadline = self.sleepTimer.deadline
+            self.sleepProblem = self.sleepTimer.failure
+        }
         syncNightWatch()
+        if startsTimers {
+            self.workSession.breakAudio = ringAudio
+        }
         self.workSession.onChange = { [weak self] in self?.syncFocus() }
         syncFocus()
         loadLeaderboardCache()
@@ -850,6 +967,11 @@ final class EnergyStore: ObservableObject {
             Task { @MainActor in self?.applySystemSnapshot(snapshot) }
         }
         if startsTimers {
+            conversionObserver = NotificationCenter.default.publisher(for: VideoCreditConversionStore.didSave)
+                .sink { [weak self] _ in
+                    guard let self else { return }
+                    self.applyVideoCompute(self.videoCompute, refreshing: self.refreshingVideoPlatforms)
+                }
             clockTimer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
                 .sink { [weak self] date in self?.tick(now: date) }
         }
@@ -858,6 +980,10 @@ final class EnergyStore: ObservableObject {
     func activate(_ target: CompactActionTarget) {
         switch target {
         case .account(let id): cancelNightWatchConfirmation(); selectAccount(id); setMode(.quota)
+        case .antigravityRadar:
+            cancelNightWatchConfirmation()
+            setMode(.radar)
+            showsAntigravityRadar = true
         case .page(let mode): cancelNightWatchConfirmation(); setMode(mode)
         case .nightWatch: requestNightWatchToggle()
         case .nightWatchMode:

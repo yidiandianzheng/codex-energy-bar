@@ -22,6 +22,8 @@ enum ResetRadarSources {
         }
         struct Source: Decodable { let url: String? }
         struct Scheduled: Decodable {
+            /// 与 `latest_reset.id` 相同即同一条帖子：它可能同时宣布上一轮已完成和下一轮预告。
+            let id: String?
             let status: String?
             let scheduled_for: String?
             let announced_at: String

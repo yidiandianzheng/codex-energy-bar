@@ -18,8 +18,8 @@ struct EnergyCLIRequest: Codable {
             }
             return Self(command: command, value: args[1])
         case "focus":
-            guard args.count == 2, ["start", "pause", "resume", "skip", "postpone", "reset"].contains(args[1]) else {
-                throw CLIError.message("用法：focus start|pause|resume|skip|postpone|reset")
+            guard args.count == 2, ["start", "pause", "resume", "skip", "postpone", "preview", "reset"].contains(args[1]) else {
+                throw CLIError.message("用法：focus start|pause|resume|skip|postpone|preview|reset")
             }
             return Self(command: command, value: args[1])
         case "export":
@@ -96,7 +96,7 @@ enum EnergyCLI {
     static let help = """
     算力环本地 CLI（控制已经运行的应用；JSON 输出）
       energyctl night-watch on|off|restore|mode-dark|mode-visible   开关待命、切换熄屏/可视、恢复旧版亮度
-      energyctl focus start|pause|resume|skip|postpone|reset   专注倒计时：开始/暂停/继续/跳过休息/推迟 5 分钟/重置
+      energyctl focus start|pause|resume|skip|postpone|preview|reset   专注倒计时：开始/暂停/继续/跳过休息/推迟 5 分钟/预览休息动画/重置
       energyctl status                       查询窗口、额度摘要、雷达状态、调度建议
       energyctl advise                       只读调度建议 JSON：推荐账户、紧张程度、是否该换账户/等重置
       energyctl quota                        只读：每个账户的额度语义（百分比窗口 / 余额 / 积分 / 不可用）

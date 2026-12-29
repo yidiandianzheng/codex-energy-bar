@@ -17,6 +17,38 @@ struct ResetRadarSnapshot {
     var reference: ResetReferenceForecast?
     var checkedAt: Date
     var errors: [String]
+    var ag = AntigravityStatus()
+
+    struct AntigravityStatus {
+        static let url = URL(string: "https://aireset.info/en/")!
+        var forecast: AntigravityResetForecast?
+        var checkedAt: Date?
+        var problem: String?
+
+        func current(_ now: Date) -> AntigravityResetForecast? {
+            guard forecast?.isFresh(now: now) == true else { return nil }
+            return forecast
+        }
+
+        static func percent(_ value: Double?) -> String {
+            guard let value else { return "—" }
+            return value.formatted(.number.precision(.fractionLength(0...2))) + "%"
+        }
+
+        func label(_ now: Date, alertsOnly: Bool = false) -> String? {
+            guard let f = current(now) else { return nil }
+            let high = f.alertPercent(now: now)
+            if alertsOnly && high == nil { return nil }
+            guard let value = high ?? f.percent24 ?? f.percent48 else { return nil }
+            let hours = value == f.percent24 ? 24 : 48
+            return "\(hours)h " + Self.percent(value)
+        }
+    }
+
+    func alertRows(now: Date) -> [String] {
+        [alertPercentText(now: now).map { "C " + $0 },
+         ag.label(now, alertsOnly: true).map { "反 " + $0 }].compactMap { $0 }
+    }
 
     func activeWatch(now: Date) -> ResetRadarSources.Primary.Watch? {
         guard primaryIsFresh(now: now), let watch = primary?.data.active_watch,
@@ -49,6 +81,17 @@ struct ResetRadarSnapshot {
     /// confirmation or a probability. One validity rule gates all its UI.
     static let officialGraceInterval: TimeInterval = 2 * 3600
 
+    /// 同一帖放行：仅当来源把「上一次完成」与「下一次预告」写成同一条帖子
+    /// （id 非空且完全相同、时刻完全相同）时才成立；不做任何时间容差。
+    /// 不同帖哪怕只晚 1 秒，或同 id 但时刻不同，都按后续完成撤回。
+    static func samePost(completedID: String?, completedAt: Date,
+                         announcedID: String?, announcedAt: Date) -> Bool {
+        guard let completedID = completedID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let announcedID = announcedID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !completedID.isEmpty, completedID == announcedID else { return false }
+        return completedAt == announcedAt
+    }
+
     func officialConfirmation(now: Date) -> ResetRadarSources.Primary.Scheduled? {
         guard primaryIsFresh(now: now), let scheduled = primary?.data.scheduled_reset else { return nil }
         if let status = scheduled.status?.lowercased(), !["scheduled", "announced", "pending"].contains(status) {
@@ -60,8 +103,13 @@ struct ResetRadarSnapshot {
               let target = ResetRadarSources.date(scheduled.scheduled_for),
               target > announced,
               now <= target.addingTimeInterval(Self.officialGraceInterval) else { return nil }
+        // 同一条普通重置预告帖同时宣布上一轮完成与下一轮未来窗口时，id 与时刻都相同，
+        // 这不是后续完成；没有明确未来时间或不是同帖，一律按原规则撤回。
         if let latest = primary?.data.latest_reset, latest.reset_type == "regular",
-           let completed = ResetRadarSources.date(latest.announced_at), completed >= announced { return nil }
+           let completed = ResetRadarSources.date(latest.announced_at),
+           !Self.samePost(completedID: latest.id, completedAt: completed,
+                          announcedID: scheduled.id, announcedAt: announced),
+           completed >= announced { return nil }
         if referenceMetadataIsFresh(now: now), let completed = ResetRadarSources.date(reference?.last_reset_at),
            completed >= announced { return nil }
         return scheduled
@@ -131,9 +179,51 @@ struct ResetRadarSnapshot {
         let compactValue: String
         /// 悬停与辅助功能共用的完整说明。
         let detail: String
+        /// 有效主预测原始值严格大于 80% 时为 true：视图用高对比醒目标记。
+        var alert = false
+        /// 红行里的短提示，例如「93% 08:00前」。
+        var alertText: String? = nil
     }
 
     func publicResetRailForecast(now: Date) -> RailForecast {
+        // 有有效概率时主显概率：同帖预告（即使已修复识别）只把时间写进说明，
+        // 不能把 93% 承诺窗口顶成一行「预告」。
+        if let probability = rawProbability(now: now) {
+            let window = publicResetWindowLabel(now: now)
+            let shown = Self.railPercent(probability)
+            let jointHeadline = jointModel && usesReferenceProbability(now: now) && commitmentProbability(now: now) == nil
+            var detail = [jointHeadline ? "全局重置或新增存储重置卡" : "公共额度重置预测", "窗口 \(window)", "\(shown)%",
+                          "来源 \(probabilitySourceName(now: now))"]
+            if !jointHeadline, let pace24 = referenceProbability(now: now) {
+                detail.append("24h \(Self.railPercent(pace24))%（\(modelName)）")
+            }
+            if let pace48 = referenceProbability48h(now: now) {
+                detail.append("48h \(Self.railPercent(pace48))%（\(modelName)）")
+            }
+            if let confidence = confidenceText(now: now) { detail.append(confidence) }
+            if let signal = commitmentSignal(now: now), let target = signal.target {
+                detail.append("承诺窗口至 \(Self.deadlineText(target, now: now))（北京时间）")
+            }
+            if let watch = activeWatch(now: now) {
+                detail.append("来源窗口「\(watch.forecast_window)」")
+            }
+            if let scheduled = officialConfirmation(now: now),
+               let target = ResetRadarSources.date(scheduled.scheduled_for) {
+                detail.append("来源预告 \(Self.railTime(target))（北京时间）")
+            }
+            let sourceTime = jointHeadline ? reference?.modelUpdatedAt
+                : (commitmentProbability(now: now) != nil || usesReferenceProbability(now: now) && !isAveraged(now: now)
+                   ? reference?.updated_at : primary?.meta.generated_at)
+            detail.append("来源更新 \(ResetRadarSources.beijing(ResetRadarSources.date(sourceTime)))（北京时间）")
+            detail.append("数据检查 \(ResetRadarSources.beijing(checkedAt))（北京时间）")
+            let currentAlert = alert(now: now)
+            return RailForecast(kind: .publicReset,
+                                value: "\(window) · \(shown)%",
+                                compactValue: "\(shown)%",
+                                detail: detail.joined(separator: " · "),
+                                alert: currentAlert != nil,
+                                alertText: currentAlert == nil ? nil : alertShortText(now: now))
+        }
         if let scheduled = officialConfirmation(now: now),
            let target = ResetRadarSources.date(scheduled.scheduled_for) {
             let due = target <= now
@@ -141,29 +231,9 @@ struct ResetRadarSnapshot {
                 kind: .publicReset,
                 value: due ? "到点 · 待确认" : "预告 " + Self.railTime(target),
                 compactValue: due ? "到点待确认" : "预告" + Self.railDay(target),
-                detail: "公共额度重置预告 · \(ResetRadarSources.beijing(target))（北京时间）"
+                detail: "公共额度重置预告 · \(Self.deadlineText(target, now: now))（北京时间）"
                     + " · 来源 Codex Resets · " + (due ? "已到点，等待账户确认" : "待确认")
                     + " · 实际到账以账户额度为准")
-        }
-        if let probability = rawProbability(now: now) {
-            let window = publicResetWindowLabel(now: now)
-            let shown = Self.railPercent(probability)
-            var detail = ["公共额度重置预测", "窗口 \(window)", "\(shown)%",
-                          "来源 \(probabilitySourceName(now: now))",
-                          "数据检查 \(ResetRadarSources.beijing(checkedAt))（北京时间）"]
-            if let pace48 = referenceProbability48h(now: now) {
-                detail.append("48h \(Self.railPercent(pace48))%（独立节奏模型）")
-            }
-            if let signal = commitmentSignal(now: now), let target = signal.target {
-                detail.append("承诺窗口至 \(ResetRadarSources.beijing(target))（北京时间）")
-            }
-            if let watch = activeWatch(now: now) {
-                detail.append("来源窗口「\(watch.forecast_window)」")
-            }
-            return RailForecast(kind: .publicReset,
-                                value: "\(window) · \(shown)%",
-                                compactValue: "\(shown)%",
-                                detail: detail.joined(separator: " · "))
         }
         if let watch = activeWatch(now: now) {
             return RailForecast(
@@ -275,17 +345,52 @@ struct ResetRadarSnapshot {
     private static func railTime(_ date: Date) -> String { railTimeFormatter.string(from: date) }
     private static func railDay(_ date: Date) -> String { railDayFormatter.string(from: date) }
 
+    private static let deadlineFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter
+    }()
+
+    private static let beijingCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        return calendar
+    }()
+
+    /// 北京时间日期 + 今天/明天/昨天。跨日按北京时间算，倒计时与文案因此随日期变化。
+    static func deadlineText(_ date: Date, now: Date) -> String {
+        let text = deadlineFormatter.string(from: date)
+        let day = beijingCalendar.startOfDay(for: date)
+        let today = beijingCalendar.startOfDay(for: now)
+        let days = Int(day.timeIntervalSince(today) / 86_400)
+        switch days {
+        case 0: return text + "（今天）"
+        case 1: return text + "（明天）"
+        case -1: return text + "（昨天）"
+        default: return text
+        }
+    }
+
     /// Compatibility entry point; a dated source announcement has no implied odds.
     func officialProbability(now: Date) -> Double? { nil }
 
     /// Timestamp and reset-cycle freshness of the codex-reset.com response.
     /// Each published number is validated separately so one unusable field does
     /// not discard another documented reading from the same fresh response.
-    func referenceMetadataIsFresh(now: Date) -> Bool {
+    private func referenceTimestampsAreFresh(now: Date) -> Bool {
         guard let updated = ResetRadarSources.date(reference?.updated_at),
               let lastReset = ResetRadarSources.date(reference?.last_reset_at),
               now.timeIntervalSince(checkedAt) <= 1800, now.timeIntervalSince(updated) <= 1800,
               updated <= now.addingTimeInterval(300), lastReset <= updated.addingTimeInterval(300) else { return false }
+        return true
+    }
+
+    // 历史节奏按上次重置分轮，新公告则另按帖子身份核对。
+    func referenceMetadataIsFresh(now: Date) -> Bool {
+        guard referenceTimestampsAreFresh(now: now),
+              let lastReset = ResetRadarSources.date(reference?.last_reset_at) else { return false }
         // The sites record observation and announcement at different instants of one reset.
         if let latest = primary?.data.latest_reset, latest.reset_type == "regular",
            let completed = ResetRadarSources.date(latest.announced_at),
@@ -293,17 +398,39 @@ struct ResetRadarSnapshot {
         return true
     }
 
+    var jointModel: Bool { reference?.isJoint == true }
+    var modelName: String { jointModel ? "综合历史基准" : "独立节奏模型" }
+
+    // 承诺信号由原有逻辑校验，综合预测失效不能撤销真实预告。
+    private func modelIsCurrent(now: Date) -> Bool {
+        guard referenceMetadataIsFresh(now: now) else { return false }
+        guard jointModel else { return true }
+        guard let updated = ResetRadarSources.date(reference?.modelUpdatedAt),
+              let last = ResetRadarSources.date(reference?.last_reset_at) else { return false }
+        return (-300...1800).contains(now.timeIntervalSince(updated)) && updated >= last
+    }
+
+    func confidenceText(now: Date) -> String? {
+        guard modelIsCurrent(now: now) else { return nil }
+        switch reference?.modelConfidence {
+        case "low": return "模型置信度低"
+        case "medium": return "模型置信度中等"
+        case "high": return "模型置信度高"
+        default: return nil
+        }
+    }
+
     func referenceIsFresh(now: Date) -> Bool {
-        guard referenceMetadataIsFresh(now: now),
-              let value = reference?.probabilities?.rounded_24h, value.isFinite, (0...100).contains(value) else { return false }
+        guard modelIsCurrent(now: now),
+              let value = reference?.modelOdds?.rounded_24h, value.isFinite, (0...100).contains(value) else { return false }
         return true
     }
 
     /// The source's own published 48-hour cadence value; only metadata gated so
     /// the 24-hour and 48-hour readings remain independent.
     func referenceProbability48h(now: Date) -> Double? {
-        guard referenceMetadataIsFresh(now: now),
-              let value = reference?.probabilities?.rounded_48h, value.isFinite, (0...100).contains(value) else { return nil }
+        guard modelIsCurrent(now: now),
+              let value = reference?.modelOdds?.rounded_48h, value.isFinite, (0...100).contains(value) else { return nil }
         return value
     }
 
@@ -311,20 +438,43 @@ struct ResetRadarSnapshot {
     /// committed window. Use that documented value while it is fresh, in range,
     /// not superseded by a confirmed reset, and not long past its deadline.
     func commitmentSignal(now: Date) -> ResetCommitmentSignal? {
-        guard referenceMetadataIsFresh(now: now), let signal = reference?.official_signal,
+        guard referenceTimestampsAreFresh(now: now), let signal = reference?.official_signal,
               let value = signal.score?.value ?? reference?.probabilities?.signal_percent,
               value.isFinite, (0...100).contains(value) else { return nil }
         let announced = ResetRadarSources.date(signal.at)
         if let announced, announced > now.addingTimeInterval(300) { return nil }
+        // 同一条新预告：两站的帖子编号、发布时间均须一致。只用经校验的预告补全缺失时间。
+        var matchingDeadline: Date?
+        if let announced, primaryIsFresh(now: now), let schedule = primary?.data.scheduled_reset,
+           let published = ResetRadarSources.date(schedule.announced_at),
+           Self.samePost(completedID: schedule.id, completedAt: published,
+                         announcedID: signal.tweet_id, announcedAt: announced) {
+            guard let valid = officialConfirmation(now: now),
+                  let time = ResetRadarSources.date(valid.scheduled_for) else { return nil }
+            matchingDeadline = time
+        }
+        if !referenceMetadataIsFresh(now: now) {
+            guard matchingDeadline != nil, let announced,
+                  let updated = ResetRadarSources.date(reference?.updated_at), updated >= announced else { return nil }
+        }
         let target = ResetRadarSources.date(signal.window?.target_at)
-            ?? ResetRadarSources.date(signal.window?.end_at)
+            ?? ResetRadarSources.date(signal.window?.end_at) ?? matchingDeadline
         if let target {
             if let announced, target <= announced { return nil }
             guard now <= target.addingTimeInterval(Self.officialGraceInterval) else { return nil }
         }
         if let announced {
+            // 同一条帖子（id 与时刻都相同）且带明确未来窗口时，不是「承诺已被后续重置兑现」。
+            var samePost = false
+            if let target, let latest = primary?.data.latest_reset, latest.reset_type == "regular",
+               let completed = ResetRadarSources.date(latest.announced_at) {
+                samePost = target > announced
+                    && Self.samePost(completedID: latest.id, completedAt: completed,
+                                     announcedID: signal.tweet_id, announcedAt: announced)
+            }
             if let latest = primary?.data.latest_reset, latest.reset_type == "regular",
-               let completed = ResetRadarSources.date(latest.announced_at), completed >= announced { return nil }
+               let completed = ResetRadarSources.date(latest.announced_at),
+               !samePost, completed >= announced { return nil }
             if let lastReset = ResetRadarSources.date(reference?.last_reset_at), lastReset >= announced { return nil }
         }
         return ResetCommitmentSignal(percent: value, target: target, windowLabel: signal.window?.label,
@@ -336,11 +486,51 @@ struct ResetRadarSnapshot {
     /// Localized description of the committed window, for the detail page.
     func commitmentWindowDescription(now: Date) -> String? {
         guard let signal = commitmentSignal(now: now) else { return nil }
-        if let target = signal.target { return ResetRadarSources.beijing(target) + "（北京时间）前" }
+        if let target = signal.target { return "北京时间 " + Self.deadlineText(target, now: now) + "前" }
         if let label = signal.windowLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
             return "来源窗口「\(label)」"
         }
         return "来源未给出截止时间"
+    }
+
+    /// 来源发布的历史常见时段（本轮样例 UTC 20–23）。换算成北京时间并限定到
+    /// 来源更新日，只当历史参考，不当作确定重置时刻或倒计时起点。
+    func referenceTimeWindowText(now: Date) -> String? {
+        guard modelIsCurrent(now: now), let window = reference?.modelWindow,
+              let startHour = window.start_hour, let endHour = window.end_hour,
+              (0...23).contains(startHour), (0...23).contains(endHour), endHour > startHour,
+              let updated = ResetRadarSources.date(reference?.modelUpdatedAt),
+              let zone = TimeZone(identifier: window.timezone ?? "UTC") else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let day = calendar.dateComponents([.year, .month, .day], from: updated)
+        guard let start = calendar.date(from: DateComponents(year: day.year, month: day.month,
+                                                             day: day.day, hour: startHour)),
+              let end = calendar.date(from: DateComponents(year: day.year, month: day.month,
+                                                           day: day.day, hour: endHour)) else { return nil }
+        if jointModel {
+            return "\(Self.hourMinuteFormatter.string(from: start))–\(Self.hourMinuteFormatter.string(from: end))（北京时间）"
+        }
+        return "北京时间 \(Self.rangeText(start, end))"
+            + "（由来源 \(window.timezone ?? "UTC") \(startHour)–\(endHour) 时换算，仅历史参考，非确定重置时刻）"
+    }
+
+    private static let hourMinuteFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    /// 北京时间的时段文本：同一天省略重复日期，跨日两边都写日期。
+    private static func rangeText(_ start: Date, _ end: Date) -> String {
+        let startText = deadlineFormatter.string(from: start)
+        let endDay = beijingCalendar.startOfDay(for: end)
+        if beijingCalendar.startOfDay(for: start) == endDay {
+            return startText + "–" + hourMinuteFormatter.string(from: end)
+        }
+        return startText + "–" + deadlineFormatter.string(from: end)
     }
 
     /// What the source website itself displays as its headline probability.
@@ -349,7 +539,7 @@ struct ResetRadarSnapshot {
     }
 
     func referenceProbability(now: Date) -> Double? {
-        referenceIsFresh(now: now) ? reference?.probabilities?.rounded_24h : nil
+        referenceIsFresh(now: now) ? reference?.modelOdds?.rounded_24h : nil
     }
 
     func announcementIs24h(now: Date) -> Bool {
@@ -362,7 +552,7 @@ struct ResetRadarSnapshot {
     }
 
     func isAveraged(now: Date) -> Bool {
-        commitmentProbability(now: now) == nil
+        !jointModel && commitmentProbability(now: now) == nil
             && announcementProbability(now: now) != nil
             && referenceProbability(now: now) != nil
             && announcementIs24h(now: now)
@@ -424,7 +614,7 @@ struct ResetRadarSnapshot {
     func probabilityTitle(now: Date) -> String {
         if commitmentProbability(now: now) != nil { return "承诺预测" }
         if isAveraged(now: now) { return "24h参考" }
-        if usesReferenceProbability(now: now) { return "24h预测" }
+        if usesReferenceProbability(now: now) { return jointModel ? "24 小时综合预测" : "24h预测" }
         guard activeWatch(now: now) != nil else { return "重置预警" }
         return announcementIs24h(now: now) ? "24h预警" : "来源预警"
     }
@@ -432,29 +622,82 @@ struct ResetRadarSnapshot {
     func scheduleText(now: Date) -> String? {
         guard let scheduled = officialConfirmation(now: now),
               let time = ResetRadarSources.date(scheduled.scheduled_for) else { return nil }
-        return (time < now ? "来源预告已到，待确认：" : "来源预告：") + ResetRadarSources.beijing(time)
+        return (time < now ? "来源预告已到，待确认：" : "来源预告：") + Self.deadlineText(time, now: now)
     }
 
-    /// Countdown tracks the third-party source's dated announcement only;
-    /// completed, withdrawn, invalid or stale metadata removes it everywhere.
+    /// Countdown tracks the third-party source's dated announcement; when that
+    /// metadata is missing, the source's committed window is still a dated
+    /// promise and keeps its own countdown. Completed, withdrawn, invalid or
+    /// stale metadata removes it everywhere.
     func countdownTarget(now: Date) -> Date? {
-        guard let scheduled = officialConfirmation(now: now) else { return nil }
-        return ResetRadarSources.date(scheduled.scheduled_for)
+        if let scheduled = officialConfirmation(now: now) {
+            return ResetRadarSources.date(scheduled.scheduled_for)
+        }
+        return commitmentSignal(now: now)?.target
+    }
+
+    /// 倒计时的来源口径：来源预告 / 承诺窗口。两者都不等于确定到账。
+    func countdownLabel(now: Date) -> String {
+        officialConfirmation(now: now) != nil ? "来源预告倒计时" : "承诺窗口倒计时"
     }
 
     func countdownText(now: Date) -> String? {
         guard let value = countdownValue(now: now), let target = countdownTarget(now: now) else { return nil }
-        return target > now ? "来源预告倒计时 " + value : value
+        return target > now ? countdownLabel(now: now) + " " + value : value
     }
 
     func countdownValue(now: Date) -> String? {
         guard let target = countdownTarget(now: now) else { return nil }
+        return Self.remainingTime(until: target, now: now)
+    }
+
+    static func remainingTime(until target: Date, now: Date) -> String {
         let remaining = target.timeIntervalSince(now)
         guard remaining > 0 else { return "时间已到·待确认" }
         let seconds = Int(ceil(remaining))
         let days = seconds / 86400
         let clock = String(format: "%02d:%02d:%02d", seconds / 3600 % 24, seconds / 60 % 60, seconds % 60)
         return (days > 0 ? "\(days)天 " : "") + clock
+    }
+
+    /// 醒目提醒：只有「有效主预测原始值严格大于 80%」才成立。承诺窗口到点即停止
+    /// 提醒，避免把预告当成确定到账；Mini 横条、侧栏、76 pt 超 Mini 与详情共用。
+    struct ResetAlert: Equatable {
+        let percent: Double
+        let target: Date?
+    }
+
+    func alert(now: Date) -> ResetAlert? {
+        guard let raw = rawProbability(now: now), raw.isFinite, raw > 80 else { return nil }
+        let signal = commitmentSignal(now: now)
+        if let target = signal?.target, now >= target { return nil }
+        return ResetAlert(percent: raw, target: signal?.target)
+    }
+
+    /// 侧栏红行短提示：例如「93% 08:00前」；跨日时带日期「93% 12/27 08:00前」。
+    func alertShortText(now: Date) -> String? {
+        guard let current = alert(now: now) else { return nil }
+        let value = current.percent
+        let shown = (value == value.rounded() ? "\(Int(value))" : String(format: "%.1f", value)) + "%"
+        guard let target = current.target else { return shown }
+        let time = Self.beijingCalendar.isDate(target, inSameDayAs: now)
+            ? Self.hourMinuteFormatter.string(from: target)
+            : Self.railTime(target)
+        return shown + " " + time + "前"
+    }
+
+    /// 与主数字同一份原始值，四舍五入只用于显示，不做阈值判断。
+    func alertPercentText(now: Date) -> String? {
+        guard let alert = alert(now: now) else { return nil }
+        let value = alert.percent
+        return (value == value.rounded() ? "\(Int(value))" : String(format: "%.1f", value)) + "%"
+    }
+
+    /// 窄条里的一行窗口：只写「至 M/d HH:mm 前」，完整口径留在详情与悬停说明。
+    func alertWindowText(now: Date) -> String? {
+        guard let alert = alert(now: now) else { return nil }
+        guard let target = alert.target else { return compactForecastDetail(now: now) }
+        return Self.railTime(target) + " 前"
     }
 
     func compactScheduleText(now: Date) -> String? {

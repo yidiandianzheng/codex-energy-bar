@@ -24,7 +24,7 @@ final class BreakCardModel: ObservableObject {
     }
 }
 
-/// 工作到点后弹出的提醒卡片：不占全屏、不抢焦点，响铃的同时给一个明确的出口。
+/// 工作到点后弹出的提醒卡片：不占全屏、不抢焦点，用于关闭咸鱼或默认跟随系统减少动态效果时。
 /// 中间那句标语可以点，也可以按「换一句」再抽一条。
 struct BreakReminderCard: View {
     @ObservedObject var model: BreakCardModel
@@ -89,7 +89,7 @@ struct BreakReminderCard: View {
                 BreakCardButton(title: "换一句", prominent: false, action: reroll)
                 BreakCardButton(title: "跳过休息", prominent: true, action: model.skip)
                 if model.canPostpone {
-                    BreakCardButton(title: "推迟 5 分钟", prominent: false, action: model.postpone)
+                    BreakCardButton(title: "5 分钟后提醒", prominent: false, action: model.postpone)
                 }
                 Spacer(minLength: 0)
             }

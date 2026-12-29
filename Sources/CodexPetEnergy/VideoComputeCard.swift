@@ -62,7 +62,7 @@ struct VideoComputeCard: View {
                 if platform.showsData {
                     Text(platform.pointsText)
                         .font(EnergyTypography.Detail.rowValue)
-                        .foregroundStyle(CreditAlert.isLow(platform.currentPoints())
+                        .foregroundStyle(platform.hasLowPoints()
                                          ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)

@@ -11,7 +11,7 @@ import Foundation
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         // 静音实例：不发声、不弹休息卡片，其余接线与真实运行一致。
         let controller = WorkSessionController(defaults: defaults, now: start,
-                                               playsSound: false, showsBreakCard: false)
+                                               showsBreakCard: false)
         let store = EnergyStore(defaults: defaults, now: start, startsTimers: false, workSession: controller)
 
         expect(store.showsFocusRow, "focus row is visible by default")
@@ -29,7 +29,7 @@ import Foundation
         expect(store.focusState.phase == .working && !store.focusState.isPaused, "third tap resumes")
 
         // 到点：切到休息，行与状态同步
-        controller.tick(now: start.addingTimeInterval(45 * 60))
+        controller.tick(now: controller.state.deadline!)
         expect(store.focusState.phase == .resting, "deadline switches the store to a break")
         expect(store.focusState.completedRounds == 1, "finished round is counted")
         expect(store.focusRemainingText == "05:00", "break starts at 05:00")
@@ -39,6 +39,11 @@ import Foundation
         expect(store.focusState.postponesUsed == 1, "postpone is recorded")
         store.postponeFocusBreak()
         expect(store.focusState.postponesUsed == 1, "only one postpone per break")
+        expect(store.focusState.isDeferred, "postpone hides the break immediately")
+        let restored = WorkSessionPersistence.load(defaults: defaults, now: .now)
+        expect(restored?.state.isDeferred == true, "postponement survives relaunch")
+        controller.tick(now: controller.state.deadline!)
+        expect(store.focusState.phase == .resting && store.focusState.completedRounds == 1, "one round after re-prompt")
         store.skipFocusBreak()
         expect(store.focusState.phase == .working, "skip starts the next round immediately")
 
@@ -46,7 +51,7 @@ import Foundation
         store.setFocusWorkMinutes(25)
         store.setFocusBreakMinutes(10)
         expect(store.focusSettings == WorkSessionSettings(workMinutes: 25, breakMinutes: 10), "settings update")
-        controller.tick(now: start.addingTimeInterval(90 * 60))
+        controller.tick(now: controller.state.deadline!)
         expect(store.focusState.phase == .resting, "the running round keeps its original 45 minutes")
         expect(store.focusRemainingText == "10:00", "the longer break is used next")
 

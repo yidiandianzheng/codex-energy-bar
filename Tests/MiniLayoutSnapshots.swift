@@ -505,6 +505,29 @@ extension MiniLayoutSnapshots {
         let standby = NightWatchController(sleepRequest: { _ in fatalError("unexpected display sleep") },
                                            installRecoveryShortcut: false)
         let standbyStore = EnergyStore(defaults: preferences, startsTimers: false, nightWatch: standby)
+        precondition(standbyStore.railIdleDelay == .five)
+        standbyStore.setPanelForm(.rail)
+        let fullSize = standbyStore.railLayout(screenHeight: 900).size
+        standbyStore.setRailCondensed(true)
+        let mini = standbyStore.railLayout(screenHeight: 900)
+        precondition(mini.isGlance && mini.size.width == 76 && mini.size.height <= fullSize.height)
+        standbyStore.setRailDelay(.never)
+        standbyStore.setRailCondensed(true)
+        precondition(!standbyStore.railCondensed && standbyStore.railLayout(screenHeight: 900).size == fullSize)
+        for delay in RailIdleDelay.allCases {
+            standbyStore.setRailDelay(delay)
+            precondition(RailIdleDelay.load(from: preferences) == delay)
+        }
+        standbyStore.setRailDelay(.five)
+        standbyStore.setRailCondensed(true)
+        standbyStore.setMode(.quota)
+        precondition(!standbyStore.railCondensed)
+        standbyStore.setCompactMode()
+        standbyStore.setRailCondensed(true)
+        standbyStore.setPanelForm(.bar)
+        standbyStore.setRailCondensed(true)
+        precondition(!standbyStore.railCondensed)
+        print("PASS rail idle settings, expansion on page change and horizontal exclusion")
         var openedModes = 0
         standbyStore.showNightWatchModes = { openedModes += 1 }
         standbyStore.activate(.nightWatch)
@@ -583,6 +606,49 @@ extension MiniLayoutSnapshots {
                 caption: nil, detail: nil, percent: value, windows: [], state: .ok,
                 sourceURL: nil, updatedAt: .now, numericValue: Double(value))
         }
+        let sample = [BalanceReading.codex(limits: [.init(id: "primary", title: "5 小时",
+            remainingPercent: 87, resetsAt: .now.addingTimeInterval(3600), windowDurationMins: 300)]),
+            money(7.43), credit("WorkBuddy", 3051), credit("Trae CN", 2648.7), percent(76)]
+        let video = [VideoPlatformReading(id: "libtv", title: "LibTV", kind: .libtv,
+            state: .ok, balance: VideoBalance(points: 48)),
+            VideoPlatformReading(id: "xiaoyunque", title: "小云雀", kind: .xiaoyunque,
+                state: .ok, balance: VideoBalance(points: 1872)),
+            VideoPlatformReading(id: "xinpianchang", title: "新片场", kind: .xinpianchang,
+                state: .stale("官网记录"), balance: VideoBalance(points: 45.4))]
+        for count in [2, 3] {
+            for running in [false, true] {
+                var layout = EnergyPanelLayout.railContent(readings: sample, videoRows: count,
+                    screenHeight: 900, codexDateCount: 1, forecastRowCount: 2, includeNightWatch: true)
+                let ids = layout.readings.map(\.id)
+                layout.shorten(videoRows: count, statusRows: running ? 2 : 0)
+                precondition(layout.isGlance && layout.readings.map(\.id) == ids)
+                let expectedHeight: CGFloat = (count == 3 ? 262 : 231) + (running ? 40 : 0)
+                precondition(layout.size == CGSize(width: 76, height: expectedHeight))
+                let focus = running ? WorkSessionState(phase: .working, isPaused: true, pausedRemaining: 1200) : .init()
+                let root = RailGlanceView(readings: sample, videos: Array(video.prefix(count)),
+                    focus: focus, settings: .default, standby: running ? .visible : nil, expand: {})
+                    .frame(width: layout.size.width, height: layout.size.height)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                let host = NSHostingView(rootView: root)
+                let frame = CGRect(origin: .zero, size: layout.size)
+                let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                host.frame = frame
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+                host.layoutSubtreeIfNeeded()
+                precondition(markers(in: host).isEmpty, "glance cannot toggle standby or focus")
+                if let folder = ProcessInfo.processInfo.environment["RAIL_GLANCE_FIXTURES"] {
+                    let file = URL(fileURLWithPath: folder).appendingPathComponent("glance-\(count)-\(running).png")
+                    let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                    try! bitmap.representation(using: .png, properties: [:])!.write(to: file)
+                }
+                window.close()
+            }
+        }
+        print("PASS rail glance even/odd metrics and running status")
         func text(_ reading: BalanceReading) -> String {
             switch CompactAccountCell.railValue(for: reading) {
             case .message(let text): return text
@@ -595,6 +661,9 @@ extension MiniLayoutSnapshots {
         }
 
         // 积分余额：完整数字 + 千分位 + 1 位小数（1729.72 → "1,729.7"）。
+        check(money(9.99), "<10.0", "DeepSeek 低于十元，不能四舍五入为十元")
+        check(money(10), "10.0", "DeepSeek 恰好十元")
+        check(credit("workbuddy", 999.99), "<1,000.0", "千分位进位不误报")
         check(credit("workbuddy", 1729.72), "1,729.7", "WorkBuddy 积分")
         check(credit("workbuddyintl", 1729.72), "1,729.7", "WorkBuddy AI 积分")
         check(credit("dumate", 120), "120.0", "百度搭子积分")
@@ -665,7 +734,7 @@ extension MiniLayoutSnapshots {
 
     /// 竖条标红与置顶排序的纯函数契约。
     ///
-    /// 1.5.20 起「告警」与「没结论」是两个概念：只有 `.ok` / `.stale` 且 <30% 才算
+    /// 1.5.20 起「告警」与「没结论」是两个概念：只有 `.ok` 且 <20% 才算
     /// 低余额（标红 + 置顶），失败 / 未配置只走次要色的中性分组，不再抢首位。
     static func verifyLowBalanceContract() {
         func reading(_ id: String, percent: Int?, state: BalanceState = .ok) -> BalanceReading {
@@ -678,21 +747,21 @@ extension MiniLayoutSnapshots {
 
         let credit = reading("credit", percent: nil)
         let fifty = reading("fifty", percent: 50)
-        let thirty = reading("thirty", percent: 30)
-        let twentyNine = reading("twenty-nine", percent: 29)
+        let twenty = reading("twenty", percent: 20)
+        let nineteen = reading("nineteen", percent: 19)
         let failed = reading("failed", percent: nil, state: .failed("演示"))
         let unconfigured = reading("unconfigured", percent: nil, state: .unconfigured("演示"))
         let hundred = reading("hundred", percent: 100)
         let loading = reading("loading", percent: nil, state: .loading)
-        let input = [credit, fifty, thirty, twentyNine, failed, unconfigured, hundred, loading]
+        let input = [credit, fifty, twenty, nineteen, failed, unconfigured, hundred, loading]
         let inputIDs = input.map(\.id)
 
-        // 30 不算红，29 算红；失败 / 未配置不再是告警；积分类和加载中不参与。
-        precondition(!EnergyPanelLayout.railEmphasizesLowBalance(thirty), "30% is not red")
-        precondition(EnergyPanelLayout.railEmphasizesLowBalance(twentyNine), "29% is red")
+        // 20 不算红，19 算红；失败 / 未配置不再是告警；积分类和加载中不参与。
+        precondition(!EnergyPanelLayout.railEmphasizesLowBalance(twenty), "20% is not red")
+        precondition(EnergyPanelLayout.railEmphasizesLowBalance(nineteen), "19% is red")
         precondition(EnergyPanelLayout.railEmphasizesLowBalance(reading("zero", percent: 0)), "0% is red")
-        precondition(EnergyPanelLayout.railEmphasizesLowBalance(
-            reading("stale", percent: 25, state: .stale("旧数据"))), "stale reading still uses its percentage")
+        precondition(!EnergyPanelLayout.railEmphasizesLowBalance(
+            reading("stale", percent: 5, state: .stale("旧数据"))), "stale readings must stay neutral")
         precondition(!EnergyPanelLayout.railEmphasizesLowBalance(failed),
                      "a failed read is not a low balance: it has no percentage at all")
         precondition(!EnergyPanelLayout.railEmphasizesLowBalance(unconfigured),
@@ -703,14 +772,14 @@ extension MiniLayoutSnapshots {
         // 失败 / 未配置是「需要处理」，不是「告警」：中性分组。
         precondition(EnergyPanelLayout.railShowsProblemState(failed), "failure belongs to the problem group")
         precondition(EnergyPanelLayout.railShowsProblemState(unconfigured), "unconfigured belongs to the problem group")
-        precondition(!EnergyPanelLayout.railShowsProblemState(twentyNine), "a real alert is not a problem row")
+        precondition(!EnergyPanelLayout.railShowsProblemState(nineteen), "a real alert is not a problem row")
         precondition(!EnergyPanelLayout.railShowsProblemState(credit), "a readable credit row is not a problem row")
         precondition(!EnergyPanelLayout.railShowsProblemState(loading), "loading is not a problem row")
 
         // 三段分组：真实告警（按百分比升序）→ 失败 / 未配置（原顺序）→ 其余（原顺序）。
         let ordered = EnergyPanelLayout.railOrderedReadings(input)
-        precondition(ordered.map(\.id) == ["twenty-nine", "failed", "unconfigured",
-                                           "credit", "fifty", "thirty", "hundred", "loading"],
+        precondition(ordered.map(\.id) == ["nineteen", "failed", "unconfigured",
+                                           "credit", "fifty", "twenty", "hundred", "loading"],
                      "only real low balances lead; failed / unconfigured form a fixed group after them: \(ordered.map(\.id))")
         precondition(input.map(\.id) == inputIDs, "ordering is pure and does not mutate the input")
 

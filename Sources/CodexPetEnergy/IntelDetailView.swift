@@ -62,7 +62,10 @@ struct IntelDetailView: View {
                 refresh: refresh
             )
         default:
-            ResetRadarDetailView(snapshot: store.radarSnapshot, loading: store.isRefreshingRadar)
+            ResetRadarDetailView(snapshot: store.radarSnapshot, loading: store.isRefreshingRadar,
+                account: store.allBalanceReadings.first { $0.id == BalanceProvider.antigravity.id },
+                showAG: $store.showsAntigravityRadar,
+                queuedUntil: store.radarRefreshQueuedUntil, refresh: store.requestRadarRefresh)
         }
     }
 }

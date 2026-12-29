@@ -34,7 +34,7 @@ struct BalanceProviderCard: View {
                         Text(prefix).font(EnergyTypography.Detail.body).foregroundStyle(.secondary)
                     }
                     Text(value).font(EnergyTypography.Detail.metric)
-                        .foregroundStyle(reading.hasLowCredits ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
+                        .foregroundStyle(reading.hasLowBalance ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                 } else {
                     Text("—").font(EnergyTypography.Detail.metric).foregroundStyle(.secondary)
                 }

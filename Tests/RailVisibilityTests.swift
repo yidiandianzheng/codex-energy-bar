@@ -70,11 +70,11 @@ let twoAlerts = [percentReading("p20", 20), percentReading("p5a", 5),
 check(EnergyPanelLayout.railOrderedReadings(twoAlerts).map(\.id) == ["p5a", "p5b", "p10", "p20"],
       "alerts sort by percent ascending and equal percents keep their incoming order")
 
-// ── 3. 阈值边界：30 不越线，29 越线 ────────────────────────────────────────
-check(!EnergyPanelLayout.railEmphasizesLowBalance(percentReading("thirty", 30)),
-      "percent == 30 must not cross the low-balance threshold")
-check(EnergyPanelLayout.railEmphasizesLowBalance(percentReading("twentynine", 29)),
-      "percent == 29 is the first value below the threshold")
+// ── 3. 阈值边界：20 不越线，19 越线 ────────────────────────────────────────
+check(!EnergyPanelLayout.railEmphasizesLowBalance(percentReading("twenty", 20)),
+      "percent == 20 must not cross the low-balance threshold")
+check(EnergyPanelLayout.railEmphasizesLowBalance(percentReading("nineteen", 19)),
+      "percent == 19 is the first value below the threshold")
 check(EnergyPanelLayout.railEmphasizesLowBalance(percentReading("zero", 0)),
       "0% still counts as a low-balance alert (it is a real reading, not a missing one)")
 
@@ -89,8 +89,8 @@ let loadingWithPercent = percentReading("loading", 5, state: .loading)
 check(!EnergyPanelLayout.railEmphasizesLowBalance(loadingWithPercent)
       && !EnergyPanelLayout.railShowsProblemState(loadingWithPercent),
       "a loading row is neither an alert nor a problem: it has no conclusion yet")
-check(EnergyPanelLayout.railEmphasizesLowBalance(percentReading("stale5", 5, state: .stale("演示"))),
-      "a stale row keeps its last real reading, so 5% is still an alert")
+check(!EnergyPanelLayout.railEmphasizesLowBalance(percentReading("stale5", 5, state: .stale("演示"))),
+      "stale 5% is not a live alert")
 
 // 积分告警只读结构化余额，辅助百分比不覆盖绝对阈值。
 func credit(_ id: String, amount: Double?, percent: Int? = nil,
@@ -100,17 +100,24 @@ func credit(_ id: String, amount: Double?, percent: Int? = nil,
                    windows: [], state: state, sourceURL: nil, updatedAt: now, numericValue: amount, currency: currency)
 }
 for id in QuotaSemantics.creditsIDs {
-    check(credit(id, amount: 299.99, percent: 80, currency: nil).hasLowCredits, "299.99 credits: " + id)
-    check(!EnergyPanelLayout.railEmphasizesLowBalance(credit(id, amount: 300, percent: 2)),
-          "300 credits with a low auxiliary percentage: " + id)
+    guard let alert = CreditAlert.account(id) else { fatalError("missing reference " + id) }
+    let limit = alert.threshold
+    check(credit(id, amount: limit.nextDown, percent: 80, currency: nil).hasLowCredits, "below ¥50: " + id)
+    check(!EnergyPanelLayout.railEmphasizesLowBalance(credit(id, amount: limit, percent: 2)),
+          "exactly ¥50, ignore auxiliary percent: " + id)
+    check(!credit(id, amount: limit.nextUp).hasLowCredits, "above ¥50: " + id)
 }
-check(CreditAlert.display("300", amount: 299.9999) == "<300", "rounding up may not display a red 300")
-check(CreditAlert.display("300.00", amount: 299.999) == "<300", "decimal precision at the threshold")
-check(CreditAlert.display("299.99", amount: 299.99) == "299.99", "preserve the visible precise amount")
-check(CreditAlert.display("300", amount: 300) == "300", "preserve exact threshold")
-check(CreditAlert.display("300", amount: nil) == "300", "preserve text without raw amount")
-check(CreditAlert.display("不限", amount: nil) == "不限", "preserve descriptive text")
-for invalid: Double? in [nil, -1, .infinity, .nan, 300, 301] {
+check(CreditAlert.account("workbuddy")?.threshold == 1000 && CreditAlert.account("trae")?.threshold == 1000,
+      "domestic top-ups at 50 CNY per thousand")
+check(CreditAlert.account("dumate")?.threshold == 25000, "DuMate top-up rate")
+check(CreditAlert.account("workbuddy")?.display("1,000.0", amount: 999.99) == "<1,000.0", "grouped rounding")
+check(CreditAlert.account("trae")?.display("1000.0", amount: 1000) == "1000.0", "exact threshold")
+for amount in [0.0, 7.4, 9.99, 10, 10.01] {
+    let cash = credit("deepseek", amount: amount, currency: "CNY", suffix: nil)
+    check(cash.hasLowBalance == (amount < 10), "DeepSeek CNY strict boundary")
+    check(!credit("deepseek", amount: amount, currency: "USD", suffix: nil).hasLowBalance, "USD is not CNY")
+}
+for invalid: Double? in [nil, -1, .infinity, .nan, 1000, 1001] {
     check(!credit("workbuddy", amount: invalid).hasLowCredits, "invalid or sufficient credit amount")
 }
 for state: BalanceState in [.stale("旧读数"), .failed("读取失败"), .unconfigured("未配置"), .loading] {
@@ -121,15 +128,15 @@ var expired = credit("workbuddy", amount: 1)
 expired.updatedAt = now.addingTimeInterval(-3_600)
 check(!expired.hasLowCredits, "expired credit amounts must stay neutral")
 check(credit("new1", amount: 0, currency: "points", suffix: nil).hasLowCredits, "points currency and zero")
-check(credit("new2", amount: 2, currency: nil).hasLowCredits, "explicit credit unit")
+check(!credit("new2", amount: 2, currency: nil).hasLowCredits, "unknown rate must not invent a conversion")
 check(!credit("deepseek", amount: 1, currency: "CNY", suffix: nil).hasLowCredits, "cash is not credits")
 check(!credit("new3", amount: 1, currency: "USD", suffix: nil).hasLowCredits, "unknown cash account")
 check(!credit("new4", amount: 1, currency: "percent", suffix: "%").hasLowCredits, "percent is not credits")
-let mixedCredits = [credit("c299", amount: 299), percentReading("p20", 20),
+let mixedCredits = [credit("trae", amount: 299), percentReading("p19", 19),
                     credit("c0", amount: 0), percentReading("p5", 5), credit("c0b", amount: 0),
                     percentReading("neutral", 31), percentReading("failure", nil, state: .failed("失败"))]
 check(EnergyPanelLayout.railOrderedReadings(mixedCredits).map(\.id) ==
-        ["p5", "p20", "c0", "c0b", "c299", "failure", "neutral"],
+        ["p5", "p19", "c0", "c0b", "trae", "failure", "neutral"],
       "alerts sort within each unit, then problems, then other rows")
 
 // ── 6. 排序后的截断：屏高不够时先砍正常行，告警必须留在可见行内 ──────────────
@@ -177,6 +184,20 @@ check(abs(hiddenWithVideo.height - (fixedRailHeight + EnergyPanelLayout.railVide
 check(hiddenWithVideo.height > fixedRailHeight,
       "two video rows must keep the rail taller than its fixed part")
 
+// 现场回归：DeepSeek 余额告警不能把 Codex 的 21% 与预告倒计时隔开。
+let lowCash = credit("deepseek", amount: 5.16, currency: "CNY", suffix: nil)
+check(lowCash.hasLowBalance, "reproduce the low cash alert")
+let miniAccounts = [percentReading("normal", 90), lowCash, percentReading("codex", 21)]
+var mini = EnergyPanelLayout.railContent(readings: miniAccounts, videoRows: 3, screenHeight: 900,
+    resetCreditCount: 0, apiBenefitRegistered: false, codexDateCount: 1,
+    forecastRowCount: EnergyPanelLayout.railForecastMaxRows, includeNightWatch: true)
+mini.size.height += EnergyPanelLayout.railStatusHeight // 反重力独立预警，与 EnergyStore 的预留一致
+check(mini.readings.map(\.id) == ["codex", "deepseek", "normal"], "Codex precedes DeepSeek even when cash is low")
+mini.shorten(videoRows: 3, statusRows: 1, alertRows: 3)
+check(mini.readings.map(\.id) == ["codex", "deepseek", "normal"] &&
+      mini.size.height == EnergyPanelLayout.glanceHeight(items: 6, statusRows: 1, alertRows: 3),
+      "condensed preserves order and reserves space for countdown and both alerts")
+
 // 重置卡随可见 Codex 移动，日期行最多占 20 pt，视频与底栏优先保留。
 let railAccounts = [percentReading("alert", 3), percentReading("codex", 60), percentReading("normal", 40)]
 func checkCardLayout(height: CGFloat, ids: [String], showsCard: Bool, showsAPI: Bool = false) {
@@ -186,12 +207,12 @@ func checkCardLayout(height: CGFloat, ids: [String], showsCard: Bool, showsAPI: 
     let expected = EnergyPanelLayout.railHeight(rows: ids.count, videoRows: 2) + (showsCard ? 20 : 0) + (showsAPI ? 32 : 0)
     check(content.size == CGSize(width: 168, height: expected), "rendered rows match the window height")
 }
-checkCardLayout(height: 143, ids: ["alert"], showsCard: false)
-checkCardLayout(height: 169, ids: ["alert", "codex"], showsCard: false)
-checkCardLayout(height: 189, ids: ["alert", "codex"], showsCard: true)
-checkCardLayout(height: 215, ids: ["alert", "codex", "normal"], showsCard: true)
-checkCardLayout(height: 221, ids: ["alert", "codex"], showsCard: true, showsAPI: true)
-checkCardLayout(height: 247, ids: ["alert", "codex", "normal"], showsCard: true, showsAPI: true)
+checkCardLayout(height: 143, ids: ["codex"], showsCard: false)
+checkCardLayout(height: 169, ids: ["codex", "alert"], showsCard: false)
+checkCardLayout(height: 189, ids: ["codex", "alert"], showsCard: true)
+checkCardLayout(height: 215, ids: ["codex", "alert", "normal"], showsCard: true)
+checkCardLayout(height: 221, ids: ["codex", "alert"], showsCard: true, showsAPI: true)
+checkCardLayout(height: 247, ids: ["codex", "alert", "normal"], showsCard: true, showsAPI: true)
 
 // 固定账户与 API 区，三张按实际张数展开；数量超出可用屏高时只限制视口。
 // 数量为 0 或未知时不显示重置卡行，也不占高度。
@@ -360,7 +381,7 @@ check(singleForecastRow.size.height == 263, "the combined row fits without cover
 let noForecastRoom = EnergyPanelLayout.railContent(readings: railAccounts, videoRows: 2,
     screenHeight: 262, resetCreditCount: 3, forecastRowCount: 2)
 check(noForecastRoom.radarForecastRows == 0, "with no vertical room the rail does not overflow")
-check(noForecastRoom.size.height == 247 && noForecastRoom.readings.map(\.id) == ["alert", "codex", "normal"],
+check(noForecastRoom.size.height == 247 && noForecastRoom.readings.map(\.id) == ["codex", "alert", "normal"],
       "an over-tight screen keeps its existing accounts instead of covering the footer")
 let noCodexForecast = EnergyPanelLayout.railContent(readings: [percentReading("alert", 3)], videoRows: 2,
     screenHeight: 900, forecastRowCount: 2)

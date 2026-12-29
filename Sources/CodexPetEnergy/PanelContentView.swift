@@ -5,6 +5,14 @@ import SwiftUI
 /// 规则单独放这里（而不是留在视图里），是为了让 `--self-test` 能直接断言这张表，
 /// 不必真的把菜单弹出来阻塞测试。
 enum PanelMenuRouting {
+    static func menuLeft(rail: CGRect, visible: CGRect, width: CGFloat) -> CGFloat? {
+        let right = rail.maxX + 8
+        let left = rail.minX - width - 8
+        if rail.midX <= visible.midX && right + width <= visible.maxX { return right }
+        if left >= visible.minX { return left }
+        return right + width <= visible.maxX ? right : nil
+    }
+
     /// 浮窗内：右键按下、Control+左键按下。
     static func isMenuTrigger(type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags) -> Bool {
         switch type {
@@ -35,6 +43,15 @@ final class PanelContentView<Content: View>: NSView {
     private var pointerTracking: CompactPointerTracking?
     private var dragWindowOrigin: CGPoint = .zero
     private var trackingCompact = false
+    var railPointerChanged: ((Bool) -> Void)?
+
+    override func mouseEntered(with event: NSEvent) {
+        if isRail() { railPointerChanged?(true) }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if isRail() { railPointerChanged?(false) }
+    }
 
     init(
         rootView: Content,
@@ -52,6 +69,9 @@ final class PanelContentView<Content: View>: NSView {
         self.activateCompactTarget = activateCompactTarget
         super.init(frame: .zero)
         addSubview(hostingView)
+        // 只监听浮窗边界，不安装全局鼠标监听。非激活浮窗也能收到移入事件。
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways,
+            .mouseEnteredAndExited, .enabledDuringMouseDrag], owner: self, userInfo: nil))
     }
 
     @MainActor required init?(coder: NSCoder) {
@@ -198,9 +218,19 @@ final class PanelContentView<Content: View>: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        // 走 PanelMenuPresenter：默认实现就是下面这一行 NSMenu.popUpContextMenu，
-        // 参数一字未改；自测把它换成记录器后可以在不真的弹菜单的情况下断言这条路径走到了。
-        PanelMenuPresenter.popUp(menuProvider(), event, self)
+        let menu = menuProvider()
+        // 贴边窄条比菜单更窄。尽量让菜单出现在内侧空白处，整条始终可见。
+        if isRail(), let window {
+            var point = event.locationInWindow
+            if let screen = window.screen,
+               let x = PanelMenuRouting.menuLeft(rail: window.frame, visible: screen.visibleFrame,
+                                                width: menu.size.width) {
+                point.x = x - window.frame.minX
+            }
+            PanelMenuPresenter.popUpAt(menu, convert(point, from: nil), self)
+        } else {
+            PanelMenuPresenter.popUp(menu, event, self)
+        }
     }
 
     private func isHeaderDragPoint(_ point: CGPoint) -> Bool {

@@ -56,6 +56,39 @@ import Foundation
         let autoController = NightWatchController(sleepRequest: immediate { true },
                                                   battery: { battery }, installRecoveryShortcut: false)
         let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var sleepAlarm: Timer?
+        var sleepRequests = 0
+        var activeWhenSleepRequested: Bool?
+        let simulated = SystemSleepTimer(notifications: NotificationCenter(), addTimer: { sleepAlarm = $0 },
+            beginActivity: { {} }, requestSleep: {
+                activeWhenSleepRequested = autoController.isActive
+                sleepRequests += 1
+                return "模拟请求失败"
+            }, sleptSeconds: { 0 })
+        let timed = EnergyStore(defaults: recoveryDefaults, startsTimers: false, nightWatch: autoController,
+                                sleepTimer: simulated)
+        timed.setNightWatchMode(.visible)
+        timed.toggleNightWatch()
+        timed.scheduleSleep(minutes: 120)
+        expect(timed.isNightWatchActive && abs((timed.sleepDeadline?.timeIntervalSinceNow ?? 0) - 7200) < 2,
+               "two-hour timer leaves current standby running")
+        timed.cancelSleep()
+        sleepAlarm?.fire()
+        expect(sleepRequests == 0 && timed.isNightWatchActive, "cancel only cancels the timer")
+        timed.scheduleSleep(minutes: 120)
+        sleepAlarm?.fire()
+        expect(activeWhenSleepRequested == false, "standby must stop before requesting system sleep")
+        expect(sleepRequests == 1 && !timed.isNightWatchActive && timed.sleepDeadline == nil &&
+               timed.sleepProblem == "模拟请求失败", "expiry ends standby and publishes failure without retry")
+        timed.scheduleSleep(minutes: 60)
+        battery = BatteryStatus(hasBattery: true, isOnBattery: true, percentage: 15)
+        timed.tick(now: Date())
+        sleepAlarm?.fire()
+        expect(sleepRequests == 1 && timed.sleepDeadline == nil && timed.sleepProblem != nil,
+               "low battery cancels timer even without standby")
+        timed.cancelSleep()
+        battery = BatteryStatus(hasBattery: true, isOnBattery: false, percentage: 10)
+        timed.setNightWatchMode(.dark)
         autoController.start()
         autoController.checkBattery(now: start.addingTimeInterval(15))
         expect(autoController.isActive, "plugged-in low battery keeps running")

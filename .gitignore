@@ -25,3 +25,8 @@ __pycache__/
 # Generated model leaderboard reports (hand-written competitive analysis is kept in git)
 reports/*
 !reports/竞品分析与优化清单-2026-11-08.md
+
+# Music is distributed only in release bundles.
+Resources/Sounds/*.mp3
+Resources/RestHero*.png
+Resources/RestPixels.json

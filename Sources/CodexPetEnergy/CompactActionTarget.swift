@@ -6,6 +6,7 @@ enum CompactActionTarget: Hashable {
     case page(EnergyPanelMode)
     case nightWatch
     case nightWatchMode
+    case antigravityRadar
     case focus
     static let quota = Self.account(BalanceReading.codexID)
     static let balance = Self.page(.balance)

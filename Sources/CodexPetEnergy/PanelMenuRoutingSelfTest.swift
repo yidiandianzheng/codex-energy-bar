@@ -8,6 +8,20 @@ import AppKit
         let plain = NSEvent.ModifierFlags()
         let control: NSEvent.ModifierFlags = .control
 
+        for origin in [-1710.0, 0, 2560] {
+            let visible = CGRect(x: origin, y: 80, width: 1710, height: 1000)
+            for width in [76.0, 168] {
+                for x in [visible.minX, visible.maxX - width] {
+                    let rail = CGRect(x: x, y: 100, width: width, height: 262)
+                    guard let menuX = PanelMenuRouting.menuLeft(rail: rail, visible: visible, width: 320) else {
+                        failures.append("贴边右键菜单未找到可用位置"); continue
+                    }
+                    let menu = CGRect(x: menuX, y: 100, width: 320, height: 720)
+                    expect(visible.contains(menu) && !rail.intersects(menu), "菜单留在侧栏所在屏幕且不盖住侧栏")
+                }
+            }
+        }
+
         // 浮窗：右键按下与 Control+左键按下都要接管。
         expect(PanelMenuRouting.isMenuTrigger(type: .rightMouseDown, modifiers: plain), "右键按下弹菜单")
         expect(PanelMenuRouting.isMenuTrigger(type: .leftMouseDown, modifiers: control), "Control+左键弹菜单")

@@ -1,14 +1,12 @@
 import AppKit
 import Combine
 
-/// 到点响铃、提醒休息。
-///
-/// 状态机在 `WorkSession.swift`（纯 Foundation），这里只负责三件副作用：
-/// 每秒心跳、系统音效、休息卡片。声音与卡片可以关掉，回归测试用静音实例。
+/// 统一管理专注心跳与可选的休息音乐。预览只使用动画窗口，不读写计时快照。
 @MainActor
 final class WorkSessionController {
     private(set) var engine: WorkSessionEngine
     /// 阶段或剩余时间变化时通知 EnergyStore 同步已发布状态。
+    weak var breakAudio: RingAudio?
     var onChange: (() -> Void)?
 
     var state: WorkSessionState { engine.state }
@@ -19,7 +17,6 @@ final class WorkSessionController {
     var remainingText: String { engine.state.remainingText(now: now, settings: engine.settings) }
 
     private let defaults: UserDefaults
-    private let playsSound: Bool
     private let showsBreakCard: Bool
     private var ticker: AnyCancellable?
     private var wakeObserver: NSObjectProtocol?
@@ -27,13 +24,38 @@ final class WorkSessionController {
     private var cardModel: BreakCardModel?
     /// 上一句标语，跨轮次也不重复同一句。
     private var lastSloganText: String?
-    /// 播放中的音效要留住引用，否则会被立即释放。
-    private var activeSounds: [NSSound] = []
+    private var animationClosed = false
+    private let fishPanel: FishBreakPanel
+    private var waitingForDesktop = false
+    private let isPresenting: @MainActor () -> Bool
+    private var suppressBreak = false
+    var restAnchor: (() -> CGRect?)?
+    // 只在未作选择时跟随系统。右键勾选与到点实际展示使用同一个结果。
+    var usesFishBreak: Bool {
+        defaults.object(forKey: WorkSessionPersistence.fishEnabledKey) as? Bool
+            ?? !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+    var danceTitle: String? { fishPanel.danceTitle }
+    var fishBreakVisible: Bool { fishPanel.isVisible }
+    var fishBreakPreview: Bool { fishPanel.isPreview }
+
+    func toggleFishBreak() {
+        animationClosed = false
+        defaults.set(!usesFishBreak, forKey: WorkSessionPersistence.fishEnabledKey)
+        fishPanel.hide()
+        syncBreakCard(now: .now)
+    }
+
+    func previewFishBreak() {
+        guard showsBreakCard, state.phase != .resting else { return }
+        fishPanel.present(anchor: restAnchor?(), model: nil)
+    }
 
     init(defaults: UserDefaults = .standard, now: Date = .now,
-         playsSound: Bool = true, showsBreakCard: Bool = true) {
+         showsBreakCard: Bool = true, isPresenting: @escaping @MainActor () -> Bool = { RestDisplay.isPresenting() }) {
+        self.isPresenting = isPresenting
         self.defaults = defaults
-        self.playsSound = playsSound
+        self.fishPanel = FishBreakPanel(defaults: defaults)
         self.showsBreakCard = showsBreakCard
         self.now = now
         if let stored = WorkSessionPersistence.load(defaults: defaults, now: now) {
@@ -41,6 +63,7 @@ final class WorkSessionController {
         } else {
             engine = WorkSessionEngine()
         }
+        fishPanel.onCloseAnimation = { [weak self] in self?.animationClosed = true }
         if engine.state.isActive, !engine.state.isPaused {
             startTicker()
         }
@@ -104,9 +127,16 @@ final class WorkSessionController {
     /// 每秒调用一次；自检直接喂时间，不需要等真实计时器。
     func tick(now date: Date) {
         now = date
+        // 只在到点后检查全屏展示，退出展示才开始计休息时长。
+        if showsBreakCard, state.phase == .working, let deadline = state.deadline,
+           date >= deadline, waitingForDesktop || date.timeIntervalSince(deadline) <= WorkSessionState.quietOverdue,
+           isPresenting() {
+            waitingForDesktop = true
+            return
+        }
         let events = engine.tick(now: date)
-        syncBreakCard(now: date)
-        if !events.isEmpty { handle(events, now: date) }
+        if events.isEmpty { syncBreakCard(now: date) }
+        else { handle(events, now: date) }
     }
 
     private func apply(_ events: [WorkSessionEvent], now: Date) {
@@ -118,14 +148,23 @@ final class WorkSessionController {
         for event in events {
             switch event {
             case .workFinished(let overdue):
-                // 迟到太久说明人不在（睡眠、合盖）：只切状态，不响铃。
-                if overdue <= WorkSessionState.quietOverdue { playChime(for: .resting) }
-            case .breakFinished(let overdue):
-                if overdue <= WorkSessionState.quietOverdue { playChime(for: .working) }
-            case .started, .paused, .resumed, .reset, .skippedBreak, .postponed:
+                animationClosed = false
+                suppressBreak = !waitingForDesktop && overdue > WorkSessionState.quietOverdue
+                if !suppressBreak && showsBreakCard {
+                    breakAudio?.beginBreak(duration: settings.breakDuration)
+                }
+                fishPanel.hide()
+            case .paused:
+                breakAudio?.pauseBreak()
+            case .resumed:
                 break
+            default:
+                breakAudio?.stopBreak()
+                suppressBreak = false
+                fishPanel.hide()
             }
         }
+        waitingForDesktop = false
         if engine.state.isActive, !engine.state.isPaused { startTicker() } else { stopTicker() }
         persist()
         syncBreakCard(now: now)
@@ -134,29 +173,10 @@ final class WorkSessionController {
 
     // MARK: 副作用
 
-    /// 工作结束播「下课铃」，休息结束播「上课铃」；合成失败时退回系统提示音。
-    private func playChime(for phase: WorkSessionPhase) {
-        guard playsSound else { return }
-        let kind: SchoolBell.Kind = phase == .resting ? .classOver : .classStart
-        let sound = SchoolBell.fileURL(for: kind).flatMap { NSSound(contentsOf: $0, byReference: true) }
-            ?? Self.systemSound(named: phase == .resting ? "Glass" : "Ping")
-        guard let sound else { return }
-        sound.volume = 0.85
-        activeSounds.append(sound)
-        sound.play()
-        if activeSounds.count > 4 { activeSounds.removeFirst() }
-    }
-
-    private static func systemSound(named name: String) -> NSSound? {
-        let url = URL(fileURLWithPath: "/System/Library/Sounds/\(name).aiff")
-        guard let sound = NSSound(contentsOf: url, byReference: true) else { return nil }
-        sound.volume = 0.85
-        return sound
-    }
-
     private func syncBreakCard(now: Date) {
         guard showsBreakCard else { return }
-        guard engine.state.phase == .resting else {
+        guard engine.state.phase == .resting, !state.isPaused, !suppressBreak else {
+            if !fishPanel.isPreview { fishPanel.hide() }
             breakCard.hide()
             cardModel = nil
             return
@@ -180,8 +200,16 @@ final class WorkSessionController {
         }
         model.workMinutes = engine.settings.workMinutes
         model.remaining = engine.state.remaining(now: now, settings: engine.settings)
+        breakAudio?.updateBreak(remaining: model.remaining)
         model.canPostpone = engine.state.postponesUsed < 1
-        breakCard.show(model: model)
+        if usesFishBreak {
+            if breakCard.isVisible { breakCard.hide() }
+            guard !animationClosed else { return }
+            fishPanel.update(model, anchor: restAnchor?(), completedRounds: state.completedRounds)
+        } else {
+            if fishPanel.isVisible { fishPanel.hide() }
+            if !breakCard.isVisible { breakCard.show(model: model) }
+        }
     }
 
     /// 「换一句」：同一轮休息里也避开刚看过的这句。
@@ -210,6 +238,7 @@ final class WorkSessionController {
     /// 退出应用时收掉卡片与计时器，不留下悬空窗口。
     func shutdown() {
         stopTicker()
+        fishPanel.hide()
         breakCard.hide()
         cardModel = nil
     }

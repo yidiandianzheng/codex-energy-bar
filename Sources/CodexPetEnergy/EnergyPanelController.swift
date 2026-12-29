@@ -4,7 +4,7 @@ import QuartzCore
 import SwiftUI
 
 @MainActor
-final class EnergyPanelController: NSObject, NSWindowDelegate {
+final class EnergyPanelController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private enum PositionKeys {
         static let x = "codex-energy-panel-position-x"
         static let y = "codex-energy-panel-position-y"
@@ -26,12 +26,52 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
 
     private let store: EnergyStore
     private var aboutWindow: NSWindow?
+    private var libraryWindow: NSWindow?
     private let retestVideo: () -> Void
     private let refreshData: () -> Void
     private let refreshBalances: () -> Void
     private let panel: EnergyFloatingPanel
     private var statusItem: NSStatusItem?
+    private let health = MacHealth()
+    private var healthSnapshot: MacHealth.Snapshot?
+    private func updateStatusHint() {
+        let alerts = healthSnapshot?.alerts ?? []
+        let symbol = alerts.isEmpty ? "gauge.with.dots.needle.50percent" : "exclamationmark.triangle.fill"
+        let hint = (alerts + (updateDot.isHidden ? [] : ["有新版本"]) + ["右键查看菜单"]).joined(separator: " · ")
+        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "算力环 · " + hint)
+        statusItem?.button?.toolTip = "算力环 · " + hint
+    }
+    private func healthMenuItem() -> NSMenuItem {
+        let title = (healthSnapshot?.alerts.isEmpty == false ? "⚠ " : "") + "Mac 健康"
+        let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        for text in healthSnapshot?.rows ?? ["正在读取…"] {
+            submenu.addItem(withTitle: text, action: nil, keyEquivalent: "")
+        }
+        submenu.addItem(.separator())
+        submenu.addItem(item("打开系统监测", action: #selector(showSystem)))
+        row.submenu = submenu
+        return row
+    }
+    private let updates = AppRelease(repository: "yidiandianzheng/codex-energy-bar",
+                                     version: AppVersionInfo.current.shortVersion,
+                                     assetPrefix: "SuanLiHuan-")
+    private let updateDot = UpdateDot(frame: .zero)
     private var modeObserver: AnyCancellable?
+    private var railIdleTimer: Timer?
+    private var openMenus = Set<ObjectIdentifier>()
+    private var trackingPanelMenu: Bool { !openMenus.isEmpty }
+    private var menuRecoveryID: UUID?
+    // 只查本应用的浮窗。被别的窗口挡住仍算上屏，不能用 occlusionState 代替。
+    var windowOnScreen: (NSWindow) -> Bool = { window in
+        guard window.windowNumber > 0,
+              let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(window.windowNumber))
+                as? [[String: Any]], let entry = info.first else { return window.isVisible }
+        return entry[kCGWindowIsOnscreen as String] as? Bool == true
+    }
+    private var panelOnScreen: Bool {
+        panel.isVisible && !NSApp.isHidden && !panel.isMiniaturized && windowOnScreen(panel)
+    }
 
     /// 只在自测切页的一瞬间为 true（见 `rcTestSetPage`）；生产路径恒为 false。
     private var rcTestQuietPageSwitch = false
@@ -74,8 +114,12 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
                 },
                 railSizeDidChange: { [weak self] in
                     guard let self, self.store.mode == .compact, self.store.panelForm == .rail,
-                          !self.rcTestQuietPageSwitch else { return }
-                    self.resizeRail()
+                          self.panel.isVisible, !self.rcTestQuietPageSwitch else { return }
+                    let expanding = !self.store.railCondensed &&
+                        self.panel.frame.width < EnergyPanelLayout.railWidth
+                    self.resizeRail(passive: true)
+                    // 单击或辅助功能展开可能没有配对的 mouseExited，主动安排一次离栏检查。
+                    if expanding { self.scheduleRailIdle() }
                 }
             ),
             menuProvider: { [weak self] in self?.makeMenu() ?? NSMenu() },
@@ -84,7 +128,16 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             isRail: { [weak store] in store?.mode == .compact && store?.panelForm == .rail },
             activateCompactTarget: { [weak store] in store?.activate($0) }
         )
+        contentView.railPointerChanged = { [weak self] inside in
+            guard let self else { return }
+            if inside { self.scheduleRailReveal() }
+            else { self.scheduleRailIdle() }
+        }
         panel.contentView = contentView
+        store.restAnchor = { [weak self] in
+            guard let panel = self?.panel, panel.isVisible else { return nil }
+            return panel.frame
+        }
         store.showNightWatchModes = { [weak self] in
             guard let self, let view = self.panel.contentView else { return }
             let offset = EnergyPanelLayout.railStatusHeight
@@ -105,7 +158,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         panel.isMovableByWindowBackground = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
         panel.isReleasedWhenClosed = false
         panel.title = "算力环"
 
@@ -118,7 +171,27 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
                 // 解锁会话下 store.setMode 一发下去 active 就翻成 true）。
                 // 生产代码永远不会把这个标记置 true，生产行为与改动前一字不差。
                 if self.rcTestQuietPageSwitch { return }
+                self.cancelRailIdle()
+                let openingFromRail = self.displayedMode == .compact && self.displayedForm == .rail && mode != .compact
                 self.resize(for: mode)
+                if openingFromRail {
+                    // 超 Mini 展开与详情切页可能在同一轮提交两个不同的窗口动画。
+                    // 等动画结束后仅校正仍在原详情页且被侧栏宽度裁切的窗口。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                        guard let self, self.store.mode == mode, self.panel.isVisible,
+                              !self.rcTestQuietPageSwitch, !self.trackingPanelMenu else { return }
+                        let size = self.panelSize(for: mode)
+                        let frame = self.panel.frame
+                        guard frame.width + 1 < size.width else { return }
+                        self.displayedMode = mode
+                        self.setFrameKeepingVisible(CGRect(x: frame.maxX - size.width,
+                                                           y: frame.maxY - size.height,
+                                                           width: size.width, height: size.height))
+                    }
+                }
+                if mode == .compact {
+                    DispatchQueue.main.async { [weak self] in self?.scheduleRailIdle() }
+                }
                 if mode == .balance { self.refreshBalancesIfStale() }
             }
         // The optional status rows (focus / pricing / countdown) share one fixed
@@ -152,15 +225,143 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         item.button?.image = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: "算力环")
         item.button?.target = self
         item.button?.action = #selector(toggleVisibility)
+        item.button?.toolTip = "算力环 · 点按显示或隐藏浮窗，右键打开菜单"
         // 默认只有左键会发送 action，右键必须显式订阅，否则点图标右键永远没反应。
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseDown])
         statusItem = item
         lastCompactAccountCount = store.compactBalanceReadings.count
         observePanelVisibility()
         showInitialPanel()
+        scheduleRailIdle()
+    }
+
+    // 从正常启动入口调用，菜单自测与命令行不启动更新请求。
+    func startUpdateChecks() {
+        guard AppVersionInfo.current.isPackaged, let button = statusItem?.button else { return }
+        updateDot.translatesAutoresizingMaskIntoConstraints = false
+        updateDot.wantsLayer = true
+        updateDot.layer?.backgroundColor = NSColor.systemRed.cgColor
+        updateDot.layer?.cornerRadius = 3
+        updateDot.isHidden = true
+        button.addSubview(updateDot)
+        NSLayoutConstraint.activate([
+            updateDot.widthAnchor.constraint(equalToConstant: 6),
+            updateDot.heightAnchor.constraint(equalToConstant: 6),
+            updateDot.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -1),
+            updateDot.topAnchor.constraint(equalTo: button.topAnchor, constant: 2)
+        ])
+        health.start { [weak self] snapshot in
+            self?.healthSnapshot = snapshot
+            self?.updateStatusHint()
+        }
+        updates.start { [weak self] available in
+            self?.updateDot.isHidden = !available
+            self?.updateStatusHint()
+        }
+    }
+
+    private final class UpdateDot: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    @objc private func showUpdates() { updates.show() }
+
+    @objc private func showFeedback() {
+        AppSupport.feedback(appID: Bundle.main.bundleIdentifier ?? "com.local.codex-pet-energy",
+                            version: AppVersionInfo.current.summaryText, module: "算力环")
+    }
+
+    private func cancelRailIdle() {
+        railIdleTimer?.invalidate()
+        railIdleTimer = nil
+    }
+
+    /// 经过屏幕边缘时不抢占原窗口。只在窄条内持续停留时展开，点击可直接展开。
+    private func scheduleRailReveal() {
+        guard store.railCondensed, !trackingPanelMenu else { return }
+        cancelRailIdle()
+        railIdleTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.railIdleTimer = nil
+                guard self.store.railCondensed, self.panel.isVisible, !self.trackingPanelMenu,
+                      NSEvent.pressedMouseButtons == 0, self.panel.frame.contains(NSEvent.mouseLocation) else { return }
+                self.store.setRailCondensed(false)
+            }
+        }
+    }
+
+    private func scheduleRailIdle() {
+        cancelRailIdle()
+        guard store.canAutoCondenseRail, !store.railCondensed, panel.isVisible,
+              !trackingPanelMenu, !NSApp.isHidden else { return }
+        let delay = TimeInterval(store.railIdleDelay.rawValue)
+        // 单次计时。余额、倒计时、后台刷新都不延长等待时间。
+        railIdleTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.railIdleTimer = nil
+                guard self.store.canAutoCondenseRail, self.panel.isVisible,
+                      !self.trackingPanelMenu, !NSApp.isHidden else { return }
+                // 正常离开事件会从头计时。指针仍在窗内则保留展开，并兜底窗口变形时漏掉的离开事件。
+                if self.panel.frame.contains(NSEvent.mouseLocation) ||
+                    NSEvent.pressedMouseButtons != 0 || self.store.isNightWatchConfirming {
+                    self.scheduleRailIdle()
+                } else {
+                    self.store.setRailCondensed(true)
+                    // SwiftUI 在详情切回时可能合并两次尺寸变化，确保窗口与窄条同步。
+                    if self.store.railCondensed { self.resizeRail(passive: true) }
+                }
+            }
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if !trackingPanelMenu {
+            menuRecoveryID = panel.isVisible && !NSApp.isHidden ? UUID() : nil
+            checkPanelAfterMenuTransition(opening: true)
+        }
+        openMenus.insert(ObjectIdentifier(menu))
+        cancelRailIdle()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        openMenus.remove(ObjectIdentifier(menu))
+        if !trackingPanelMenu {
+            // 主线程繁忙时计时器可能迟到。如果菜单已经把浮窗带走，关闭时立即复位。
+            // 主动隐藏会清除 menuRecoveryID。稍后的检查还要覆盖窗口组异步拆除。
+            if menuRecoveryID != nil, !NSApp.isHidden, !panel.isMiniaturized, !panelOnScreen {
+                restorePanelInPlace()
+            }
+            scheduleRailIdle()
+            checkPanelAfterMenuTransition(opening: false)
+        }
+    }
+
+    /// 窗口组异步变化。每次开、关各检查一次，用户选择隐藏会撤销本次恢复。
+    private func checkPanelAfterMenuTransition(opening: Bool) {
+        guard let id = menuRecoveryID else { return }
+        let check = Timer(timeInterval: 0.25, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.menuRecoveryID == id, self.trackingPanelMenu == opening else { return }
+                if !opening { self.menuRecoveryID = nil }
+                guard !NSApp.isHidden, !self.panel.isMiniaturized, !self.panelOnScreen else { return }
+                self.restorePanelInPlace()
+                if !opening { self.scheduleRailIdle() }
+            }
+        }
+        RunLoop.main.add(check, forMode: .common)
+    }
+
+    private func restorePanelInPlace() {
+        // AppKit 有时仍报告 isVisible，先解除旧窗口的显示状态再原位上屏。
+        if panel.isVisible { panel.orderOut(nil) }
+        panel.orderFrontRegardless()
+        store.setSystemPageVisible(isPanelReadable)
     }
 
     deinit {
+        railIdleTimer?.invalidate()
         let center = NotificationCenter.default
         visibilityObservers.forEach { center.removeObserver($0) }
     }
@@ -175,6 +376,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.store.setSystemPageVisible(self.isPanelReadable)
+                    if self.isPanelReadable { self.scheduleRailIdle() }
+                    else { self.cancelRailIdle() }
                 }
             })
         }
@@ -191,6 +394,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
 
     /// 隐藏入口统一走这里：离开屏幕就立刻停掉系统页采样。
     private func hidePanelAndStopSampling() {
+        menuRecoveryID = nil
+        cancelRailIdle()
         panel.orderOut(nil)
         store.setSystemPageVisible(false)
     }
@@ -198,6 +403,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     /// 显示入口统一上报一次：`setSystemPageVisible` 只在状态真的变化时才动采样器。
     private func reportPanelVisibility() {
         store.setSystemPageVisible(isPanelReadable)
+        store.setRailCondensed(false)
+        scheduleRailIdle()
     }
 
     private func saveDraggedPosition() {
@@ -331,7 +538,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     }
 
     /// 竖条换尺寸时固定上边缘，并停在可见范围内；贴边状态继续保持。
-    private func resizeRail() {
+    private func resizeRail(passive: Bool = false) {
         let size = railSize()
         let current = panel.frame
         let visible = (panel.screen ?? NSScreen.main)?.visibleFrame
@@ -341,6 +548,8 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             origin = CGPoint(x: current.minX, y: current.maxY - size.height)
             if let visible, let edge = storedRailEdge {
                 origin.x = edge == .left ? visible.minX : visible.maxX - size.width
+            } else if let visible, current.midX > visible.midX {
+                origin.x = current.maxX - size.width
             }
         } else {
             // 从横条或展开页切过来：右边缘与上边缘保持不动，避免跳位。
@@ -348,7 +557,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         }
         let proposed = CGRect(origin: origin, size: size)
         let target = visible.map { PanelFrameLayout.clamped(proposed, to: $0) } ?? proposed
-        persistRailPosition(target)
+        if !passive { persistRailPosition(target) }
 
         displayedMode = .compact
         displayedForm = .rail
@@ -362,7 +571,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
                 panel.animator().setFrame(target, display: true)
             } completionHandler: { [weak self] in self?.panel.invalidateShadow() }
         }
-        panel.orderFrontRegardless()
+        if !passive { panel.orderFrontRegardless() }
         // 竖条仍是 compact：不调用 makeKey，不抢焦点。
     }
 
@@ -478,6 +687,9 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             case "resume": store.resumeFocus()
             case "skip": store.skipFocusBreak()
             case "postpone": store.postponeFocusBreak()
+            case "preview":
+                guard store.focusState.phase != .resting else { return ["ok": false, "error": "休息中无需预览"] }
+                store.previewFishBreak()
             case "reset": store.resetFocus()
             default: return ["ok": false, "error": "无效专注操作"]
             }
@@ -574,7 +786,31 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             }
             return item
         }
+        let ag = store.radarSnapshot?.ag
+        let forecast = ag?.current(now)
+        let antigravity: [String: Any] = [
+            "fresh": forecast != nil,
+            "percent24": forecast?.percent24.map { $0 as Any } ?? NSNull(),
+            "percent48": forecast?.percent48.map { $0 as Any } ?? NSNull(),
+            "alert": ag?.label(now, alertsOnly: true).map { $0 as Any } ?? NSNull(),
+            "sourceUpdated": ResetRadarSources.beijing(ag?.forecast?.updatedAt),
+            "checked": ResetRadarSources.beijing(ag?.checkedAt),
+            "problem": ag?.problem.map { $0 as Any } ?? NSNull()
+        ]
+        let sound = store.ringAudio
+        let soundStatus: [String: Any] = [
+            "enabled": sound.radarEnabled, "volume": sound.volume, "breakMusic": sound.musicEnabled,
+            "milestoneSeconds": sound.lastMilestone.map { $0 as Any } ?? NSNull(),
+            "lastPlayed": sound.lastPlayed?.rawValue ?? "", "problem": sound.playbackIssue ?? "",
+            "finalCountdown": store.finalRadarCountdown
+        ]
         let radar: [String: Any] = [
+            "audio": soundStatus,
+            "resetAlarm": store.resetAlarm.status,
+            "checkedAt": store.radarSnapshot.map { $0.checkedAt.timeIntervalSince1970 as Any } ?? NSNull(),
+            "queuedUntil": store.radarRefreshQueuedUntil.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
+            "loading": store.isRefreshingRadar,
+            "antigravity": antigravity,
             "summary": store.radarSnapshot?.compactText(now: now) ?? "暂无数据",
             "fresh": store.radarSnapshot?.primaryIsFresh(now: now) ?? false,
             "probabilityFresh": store.radarSnapshot?.forecastIsFresh(now: now) ?? false,
@@ -589,6 +825,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             "commitmentProbability": store.radarSnapshot?.commitmentProbability(now: now).map { $0 as Any } ?? NSNull(),
             "commitmentWindow": store.radarSnapshot?.commitmentWindowDescription(now: now).map { $0 as Any } ?? NSNull(),
             "codexResetsProbability": store.radarSnapshot?.announcementProbability(now: now).map { $0 as Any } ?? NSNull(),
+            "codexResetScope": store.radarSnapshot?.reference.map { ($0.isJoint ? "global_or_new_banked" : "global") as Any } ?? NSNull(),
             "codexResetProbability": store.radarSnapshot?.referenceProbability(now: now).map { $0 as Any } ?? NSNull(),
             "codexResetPace48h": store.radarSnapshot?.referenceProbability48h(now: now).map { $0 as Any } ?? NSNull(),
             "codexResetsURL": ResetRadarSources.primaryURL.absoluteString,
@@ -608,12 +845,16 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             "version": versionInfo.shortVersion,
             "buildDate": versionInfo.buildDateText.map { $0 as Any } ?? NSNull(),
             "mode": store.mode.rawValue, "form": store.panelForm.rawValue,
-            "selectedAccount": store.selectedAccountID, "visible": panel.isVisible,
+            "selectedAccount": store.selectedAccountID, "visible": panelOnScreen,
             "lastIntelMode": store.lastIntelMode.rawValue,
             "sizeLevel": CompactPanelSize.load().rawValue,
             "autoHideInactiveAccounts": store.autoHideInactiveAccounts,
+            "railCondensed": store.railCondensed,
+            "railIdleSeconds": store.railIdleDelay.rawValue,
             "nightWatch": [
                 "standbyMode": store.nightWatchMode.rawValue,
+                "sleepDeadline": store.sleepDeadline.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
+                "sleepProblem": store.sleepProblem.map { $0 as Any } ?? NSNull(),
                 "displaySleepFailed": store.nightWatchDisplaySleepFailed,
                 "displaySleepTimedOut": store.nightWatchDisplaySleepTimedOut,
                 "displaySleepPending": store.nightWatchDisplaySleepPending,
@@ -638,6 +879,10 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
                 "completedRounds": store.focusState.completedRounds,
                 "postponesUsed": store.focusState.postponesUsed,
                 "rowVisible": store.showsFocusRow,
+                "fishBreakEnabled": store.usesFishBreak,
+                "danceTitle": store.danceTitle ?? "",
+                "fishBreakVisible": store.fishBreakVisible,
+                "fishBreakPreview": store.fishBreakPreview,
             ],
             "refreshing": store.currentPageIsRefreshing,
             "radar": radar,
@@ -724,9 +969,14 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
 
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
+        menu.delegate = self
         // 菜单勾选态来自内存，磁盘才是唯一可信来源：出菜单前对齐一次，
         // 免得外部改过偏好后勾选和实际行为对不上（相等时这里是一次空操作）。
         store.syncAutoHideFromDefaults()
+        if !panelOnScreen {
+            menu.addItem(item("显示浮窗", action: #selector(revealPanel)))
+            menu.addItem(.separator())
+        }
         let quotaItem = item("打开账户页", action: #selector(showQuota))
         quotaItem.isEnabled = store.mode != .quota
         menu.addItem(quotaItem)
@@ -737,12 +987,20 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         let systemItem = item("打开系统监测", action: #selector(showSystem))
         systemItem.isEnabled = store.mode != .system || !panel.isVisible
         menu.addItem(systemItem)
+        menu.addItem(healthMenuItem())
         let projectsItem = item("打开今日用量", action: #selector(showProjects))
         projectsItem.isEnabled = store.mode != .projects
         menu.addItem(projectsItem)
         let radarItem = item("打开重置雷达", action: #selector(showRadar))
         radarItem.isEnabled = store.mode != .radar
         menu.addItem(radarItem)
+        let radarRefreshTitle = store.isRefreshingRadar ? "正在刷新重置预测…" :
+            (store.radarRefreshQueuedUntil != nil ? "重置预测已排队刷新" : "刷新重置预测和额度")
+        let radarRefresh = item(radarRefreshTitle, action: #selector(refreshRadarNow))
+        radarRefresh.isEnabled = !store.isRefreshingRadar && store.radarRefreshQueuedUntil == nil
+        menu.addItem(radarRefresh)
+        menu.addItem(alarmMenuItem())
+        menu.addItem(soundMenuItem())
         let leaderboardItem = item("打开模型榜", action: #selector(showLeaderboard))
         leaderboardItem.isEnabled = store.mode != .leaderboard
         menu.addItem(leaderboardItem)
@@ -759,14 +1017,15 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
 
         menu.addItem(.separator())
         let nightWatchItem = item(
-            store.isNightWatchActive ? "关闭 AI 24小时待命（恢复系统休眠）" : "开启 AI 24小时待命",
+            store.isNightWatchActive ? "关闭 AI 24小时待命" : "开启 AI 24小时待命",
             action: #selector(toggleNightWatch))
         nightWatchItem.state = store.isNightWatchActive ? .on : .off
         nightWatchItem.toolTip = "熄屏待命让显示器真正休眠、电脑继续运行；唤醒后可能需要解锁。可视待命保持屏幕亮着。"
         menu.addItem(nightWatchItem)
         let modeItem = NSMenuItem(title: "待命方式：\(store.nightWatchMode.title)", action: nil, keyEquivalent: "")
-        modeItem.submenu = makeNightWatchModeMenu()
+        modeItem.submenu = makeNightWatchModeMenu(includeSleep: false)
         menu.addItem(modeItem)
+        menu.addItem(sleepMenuItem())
         for report in store.nightWatchDisplayStatuses {
             let status = NSMenuItem(title: "\(report.name)：\(report.message)", action: nil, keyEquivalent: "")
             status.isEnabled = false
@@ -812,12 +1071,20 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         }
         breakItem.submenu = breakMenu
         menu.addItem(breakItem)
+        let fish = item("全屏休息动画", action: #selector(toggleFishBreak))
+        fish.state = store.usesFishBreak ? .on : .off
+        fish.toolTip = "勾选后即使 Mac 开启了减少动态效果，到点也会随机弹出咸鱼或女主。取消勾选可改用小卡片。"
+        menu.addItem(fish)
+        let preview = item("随机预览休息动画", action: #selector(previewFishBreak))
+        preview.isEnabled = store.focusState.phase != .resting
+        menu.addItem(preview)
+        menu.addItem(item("生活知识库…", action: #selector(showBreakLibrary)))
         let resetFocusItem = item("重置专注计时", action: #selector(resetFocus))
         resetFocusItem.isEnabled = store.focusState.isActive
         menu.addItem(resetFocusItem)
         let focusRowItem = item("在 Mini 条显示专注倒计时", action: #selector(toggleFocusRow))
         focusRowItem.state = store.showsFocusRow ? .on : .off
-        focusRowItem.toolTip = "关闭后专注计时仍在后台运行，到点照样响铃；只是 Mini 条不再占一行。"
+        focusRowItem.toolTip = "关闭后专注计时仍在后台运行，到点静音提醒；只是 Mini 条不再占一行。"
         menu.addItem(focusRowItem)
 
         menu.addItem(.separator())
@@ -834,6 +1101,18 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
             menu.addItem(formItem)
         }
         menu.addItem(.separator())
+        let idleItem = NSMenuItem(title: "侧栏自动收起 · " + store.railIdleDelay.title,
+                                  action: nil, keyEquivalent: "")
+        let idleMenu = NSMenu(title: "侧栏自动收起")
+        for delay in RailIdleDelay.allCases {
+            let option = item(delay.title, action: #selector(changeRailIdleDelay(_:)))
+            option.representedObject = delay.rawValue
+            option.state = store.railIdleDelay == delay ? .on : .off
+            idleMenu.addItem(option)
+        }
+        idleItem.submenu = idleMenu
+        idleItem.toolTip = "鼠标移出后收成单列窄条，停留半秒或点击展开。"
+        menu.addItem(idleItem)
         let autoHideItem = item("自动隐藏未打开应用的账户", action: #selector(toggleAutoHide))
         autoHideItem.state = store.autoHideInactiveAccounts ? .on : .off
         // 文案由策略生成（`AccountVisibility.autoHideMenuToolTip`）：以前手写只列了 5 个应用，
@@ -845,12 +1124,117 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         pricingRowItem.toolTip = "显示 DeepSeek 当前谷时/峰时与距下次变价的秒级倒计时；点这一行查看完整折扣与免费时段。"
         menu.addItem(pricingRowItem)
         menu.addItem(item("打开余额配置文件", action: #selector(openBalanceConfig)))
-        menu.addItem(item("隐藏浮窗（点击菜单栏图标找回）", action: #selector(hidePanel)))
         menu.addItem(item("恢复默认位置", action: #selector(resetPosition)))
+        menu.addItem(item(updates.available ? "🔴 有新版本 · 查看更新…" : "检查更新与版本记录…", action: #selector(showUpdates)))
+        menu.addItem(item("意见反馈…", action: #selector(showFeedback)))
         menu.addItem(item("关于 算力环", action: #selector(showAbout)))
         menu.addItem(.separator())
-        menu.addItem(item("退出算力环", action: #selector(quit)))
+        // 长菜单在屏幕边缘会自动上移，松开右键时不要直接命中隐藏或退出。
+        let controls = NSMenuItem(title: "隐藏与退出", action: nil, keyEquivalent: "")
+        let actions = NSMenu()
+        if panel.isVisible {
+            actions.addItem(item("隐藏浮窗（点菜单栏图标找回）", action: #selector(hidePanel)))
+        }
+        actions.addItem(item("退出算力环", action: #selector(quit)))
+        controls.submenu = actions
+        menu.addItem(controls)
         return menu
+    }
+
+    private func alarmMenuItem() -> NSMenuItem {
+        let alarm = store.resetAlarm
+        let root = NSMenuItem(title: "重置闹钟", action: nil, keyEquivalent: "")
+        let menu = NSMenu(title: root.title)
+        root.submenu = menu
+        func option(_ title: String, _ action: Selector, _ checked: Bool) {
+            let button = item(title, action: action)
+            button.state = checked ? .on : .off
+            menu.addItem(button)
+        }
+        option("强提醒 · 明确预告或超过 80%", #selector(toggleResetAlarm), alarm.enabled)
+        option("同时发送双邮箱", #selector(toggleResetMail), alarm.mailEnabled)
+        option("同步到 iCloud 提醒事项", #selector(toggleResetPhone), alarm.phoneEnabled)
+        menu.addItem(.separator())
+        for title in ["邮件 · " + alarm.mailStatus, "提醒事项 · " + alarm.phoneStatus] {
+            let status = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            status.isEnabled = false
+            menu.addItem(status)
+        }
+        menu.addItem(item("预览闹钟（仅本机）", action: #selector(previewResetAlarm)))
+        let test = item("测试已开启的通知渠道…", action: #selector(testResetChannels))
+        test.isEnabled = alarm.enabled && (alarm.mailEnabled || alarm.phoneEnabled)
+        menu.addItem(test)
+        return root
+    }
+
+    @objc private func toggleResetAlarm() {
+        store.resetAlarm.enabled.toggle()
+        store.updateCountdownVisibility()
+    }
+    @objc private func toggleResetPhone() { store.resetAlarm.phoneEnabled.toggle() }
+    @objc private func toggleResetMail() { store.resetAlarm.mailEnabled.toggle() }
+    @objc private func previewResetAlarm() { store.resetAlarm.preview() }
+    @objc private func testResetChannels() {
+        let confirm = NSAlert()
+        confirm.messageText = "发送一条通道测试？"
+        confirm.informativeText = "按已开启的渠道提交双邮箱测试邮件或创建一条 iCloud 测试提醒。"
+        confirm.addButton(withTitle: "发送测试")
+        confirm.addButton(withTitle: "取消")
+        if confirm.runModal() == .alertFirstButtonReturn { store.resetAlarm.testChannels() }
+    }
+
+    private func soundMenuItem() -> NSMenuItem {
+        let sound = store.ringAudio
+        let root = NSMenuItem(title: "提示音与音乐", action: nil, keyEquivalent: "")
+        let options = NSMenu(title: root.title)
+        root.submenu = options
+        let radar = item("重置预告分段提示音", action: #selector(toggleRadarSound))
+        radar.state = sound.radarEnabled ? .on : .off
+        options.addItem(radar)
+        let cup = item("休息到点提示音", action: #selector(toggleCupSound))
+        cup.state = sound.reminderEnabled ? .on : .off
+        options.addItem(cup)
+        let music = item("休息时轮播 12 首轻音乐", action: #selector(toggleBreakMusic))
+        music.state = sound.musicEnabled ? .on : .off
+        if RingAudio.Cue.hasPlaylist { options.addItem(music) }
+        options.addItem(.separator())
+        let volume = NSMenuItem(title: sound.volume == 0 ? "音量 · 已静音" : "音量 · \(sound.volume)%", action: nil, keyEquivalent: "")
+        let levels = NSMenu(title: "音量")
+        for value in [0, 20, 40, 60, 80, 100] {
+            let option = item(value == 0 ? "全部静音" : "\(value)%", action: #selector(setSoundLevel(_:)))
+            option.tag = value
+            option.state = sound.volume == value ? .on : .off
+            levels.addItem(option)
+        }
+        volume.submenu = levels
+        options.addItem(volume)
+        options.addItem(.separator())
+        let heading = NSMenuItem(title: sound.playbackIssue ?? (sound.volume == 0 ? "静音中，请先调整音量" : "试听"), action: nil, keyEquivalent: "")
+        heading.isEnabled = false
+        options.addItem(heading)
+        let tracks = NSMenu(title: "休息歌单")
+        let list = NSMenuItem(title: "休息歌单 · 12 首", action: nil, keyEquivalent: "")
+        list.submenu = tracks
+        for cue in RingAudio.Cue.allCases.filter({ !$0.isMusic }) + RingAudio.Cue.playlist {
+            guard let tag = RingAudio.Cue.allCases.firstIndex(of: cue) else { continue }
+            let option = item(cue.title, action: #selector(previewSound(_:)))
+            option.tag = tag
+            option.isEnabled = sound.volume > 0
+            (cue.isMusic ? tracks : options).addItem(option)
+        }
+        if RingAudio.Cue.hasPlaylist { options.addItem(list) }
+        options.addItem(item("停止播放", action: #selector(stopSound)))
+        return root
+    }
+
+    @objc private func toggleRadarSound() { store.ringAudio.radarEnabled.toggle() }
+    @objc private func toggleCupSound() { store.ringAudio.reminderEnabled.toggle() }
+    @objc private func toggleBreakMusic() { store.ringAudio.musicEnabled.toggle() }
+    @objc private func setSoundLevel(_ sender: NSMenuItem) { store.ringAudio.volume = sender.tag }
+    @objc private func stopSound() { store.ringAudio.stop() }
+    @objc private func previewSound(_ sender: NSMenuItem) {
+        guard RingAudio.Cue.allCases.indices.contains(sender.tag) else { return }
+        store.ringAudio.play(RingAudio.Cue.allCases[sender.tag])
     }
 
     private func item(_ title: String, action: Selector) -> NSMenuItem {
@@ -863,6 +1247,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     private var focusActionTitle: String {
         let remaining = store.focusRemainingText
         if store.focusState.isPaused { return "继续专注（剩余 \(remaining)）" }
+        if store.focusState.isDeferred { return "暂停稍后提醒（剩余 \(remaining)）" }
         switch store.focusState.phase {
         case .idle: return "开始专注 \(store.focusSettings.workMinutes) 分钟"
         case .working: return "暂停专注（剩余 \(remaining)）"
@@ -870,15 +1255,72 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func makeNightWatchModeMenu() -> NSMenu {
+    private func makeNightWatchModeMenu(includeSleep: Bool = true) -> NSMenu {
         let modeMenu = NSMenu(title: "待命方式")
+        modeMenu.delegate = self
         for mode in NightWatchMode.allCases {
             let option = item(mode.title, action: #selector(changeNightWatchMode(_:)))
             option.representedObject = mode.rawValue
             option.state = store.nightWatchMode == mode ? .on : .off
             modeMenu.addItem(option)
         }
+        if includeSleep {
+            modeMenu.addItem(.separator())
+            modeMenu.addItem(sleepMenuItem())
+        }
         return modeMenu
+    }
+
+    private func sleepMenuItem() -> NSMenuItem {
+        let title = store.sleepDeadline == nil ? "定时休眠" : "定时休眠 · " + (store.sleepStatus ?? "")
+        let root = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let options = NSMenu(title: "定时休眠")
+        root.submenu = options
+        if store.sleepDeadline != nil {
+            options.addItem(item("取消定时休眠", action: #selector(cancelSleepTimer)))
+            options.addItem(.separator())
+        } else if let problem = store.sleepProblem {
+            root.title = "定时休眠 · 未执行"
+            options.addItem(withTitle: problem, action: nil, keyEquivalent: "")
+            options.addItem(item("清除提示", action: #selector(cancelSleepTimer)))
+            options.addItem(.separator())
+        }
+        options.addItem(withTitle: "到点结束待命，Mac 睡眠，本机任务暂停", action: nil, keyEquivalent: "")
+        options.addItem(withTitle: "保持算力环运行，退出即取消", action: nil, keyEquivalent: "")
+        for minutes in [30, 60, 120, 180, 240] {
+            let duration = minutes < 60 ? "30 分钟" : "\(minutes / 60) 小时"
+            let option = item(duration + "后休眠", action: #selector(setSleepTimer(_:)))
+            option.tag = minutes
+            options.addItem(option)
+        }
+        options.addItem(item("自定义分钟数…", action: #selector(customSleepTimer)))
+        return root
+    }
+
+    @objc private func cancelSleepTimer() { store.cancelSleep() }
+    @objc private func setSleepTimer(_ sender: NSMenuItem) { store.scheduleSleep(minutes: sender.tag) }
+
+    @objc private func customSleepTimer() {
+        let alert = NSAlert()
+        alert.messageText = "多少分钟后让 Mac 休眠？"
+        alert.informativeText = "输入 1 到 1440 的整数。到点将结束 AI 待命并暂停本机任务。退出算力环会取消计时。"
+        let field = NSTextField(string: "120")
+        field.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
+        field.setAccessibilityLabel("休眠前的分钟数")
+        alert.accessoryView = field
+        alert.addButton(withTitle: "开始计时")
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        while alert.runModal() == .alertFirstButtonReturn {
+            if let minutes = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+               (1...1440).contains(minutes) {
+                store.scheduleSleep(minutes: minutes)
+                return
+            }
+            alert.messageText = "请输入 1 到 1440 之间的整数"
+            field.selectText(nil)
+        }
     }
 
     private func showMore() {
@@ -895,16 +1337,42 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
 
     @objc private func hidePanel() { hidePanelAndStopSampling() }
     @objc private func toggleVisibility() {
-        // 状态栏图标：右键与 Control+左键打开与「更多」同一份菜单；纯左键行为一字未改。
-        if popStatusItemMenu(for: PanelEventProbe.current()) { return }
-        if panel.isVisible {
+        let event = PanelEventProbe.current()
+        if popStatusItemMenu(for: event) { return }
+        // 菜单跟踪结束或辅助功能触发 action 时，当前事件不一定是一次完整点击。
+        // 只有确定的左键抬起可以隐藏，其他事件最多唤回已隐藏的面板。
+        if panelOnScreen {
+            guard event?.type == .leftMouseUp, !trackingPanelMenu else { return }
             hidePanelAndStopSampling()
         } else {
-            panel.orderFrontRegardless()
-            if store.mode != .compact { panel.makeKey() }
-            reportPanelVisibility()
-            if store.mode == .balance { refreshBalancesIfStale() }
+            revealPanel()
         }
+    }
+
+    /// 重新打开应用时即使知识库等窗口仍在，也要找回浮窗。保留同屏位置和当前页。
+    @objc func revealPanel() {
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        if panel.isMiniaturized { panel.deminiaturize(nil) }
+        if panel.isVisible && !windowOnScreen(panel) { panel.orderOut(nil) }
+        let pointer = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            var target = panel.frame
+            if panel.screen != screen || !visible.intersects(target) {
+                let left = store.mode == .compact && store.panelForm == .rail && storedRailEdge == .left
+                target.origin.x = left ? visible.minX : visible.maxX - target.width
+                target.origin.y = visible.maxY - target.height - 20
+            }
+            target = PanelFrameLayout.clamped(target, to: visible)
+            if target != panel.frame {
+                panel.setFrame(target, display: true)
+                compactOrigin = store.mode == .compact ? target.origin : nil
+            }
+        }
+        panel.orderFrontRegardless()
+        if store.mode != .compact { panel.makeKey() }
+        reportPanelVisibility()
+        if store.mode == .balance { refreshBalancesIfStale() }
     }
 
     /// 状态栏图标的「菜单分支」单独抽出来，入参就是事件本身：
@@ -936,8 +1404,24 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     @objc private func showQuota() { store.setMode(.quota) }
     @objc private func showProjects() { store.setMode(.projects) }
     @objc private func showPricing() { store.setMode(.pricing) }
+    @objc private func refreshRadarNow() { store.requestRadarRefresh() }
     @objc private func refresh() { refreshData() }
     @objc private func quit() { NSApp.terminate(nil) }
+
+    @objc private func showBreakLibrary() {
+        if libraryWindow?.isVisible != true {
+            let content = BreakLibraryView(items: BreakKnowledge.load())
+            let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+            window.title = "咸鱼 · 生活知识库"
+            window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.setContentSize(NSSize(width: 860, height: 540))
+            window.center()
+            libraryWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        libraryWindow?.makeKeyAndOrderFront(nil)
+    }
 
     @objc private func showAbout() {
         if aboutWindow == nil {
@@ -963,6 +1447,12 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         resize(for: store.mode)
     }
 
+    @objc private func changeRailIdleDelay(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? Int, let delay = RailIdleDelay(rawValue: raw) else { return }
+        store.setRailDelay(delay)
+        scheduleRailIdle()
+    }
+
     @objc private func changePanelForm(_ sender: NSMenuItem) {
         guard let rawValue = sender.representedObject as? String,
               let form = CompactPanelForm(rawValue: rawValue)
@@ -980,6 +1470,7 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
         // 记住切换前的形态：只有「竖条 → 横条」时才需要把窗口拉回横条保存的位置，
         // 此时窗口还停在竖条坐标上，绝不能把它写进横条的位置键。
         let wasRail = displayedForm == .rail
+        defer { scheduleRailIdle() }
         resize(for: .compact)
         if store.panelForm == .bar, wasRail, let barOrigin = storedBarOrigin() {
             // 回到横条原来保存的位置，而不是竖条当前所在的坐标。
@@ -1028,6 +1519,11 @@ final class EnergyPanelController: NSObject, NSWindowDelegate {
     @objc private func postponeFocusBreak() {
         store.postponeFocusBreak()
         refreshHostedContent?()
+    }
+
+    @objc private func toggleFishBreak() { store.toggleFishBreak() }
+    @objc private func previewFishBreak() {
+        DispatchQueue.main.async { [weak self] in self?.store.previewFishBreak() }
     }
 
     @objc private func resetFocus() {

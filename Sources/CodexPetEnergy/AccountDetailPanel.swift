@@ -203,6 +203,7 @@ struct AccountDetailPanel: View {
         if let percent = reading.percent, !reading.isCreditBalance {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text("\(percent)").font(EnergyTypography.Detail.heroMetric)
+                    .foregroundStyle(reading.hasLowBalance ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                 Text("%").font(EnergyTypography.Detail.unit).foregroundStyle(.secondary)
                 Spacer(minLength: 8)
                 if let caption = reading.caption {
@@ -216,7 +217,7 @@ struct AccountDetailPanel: View {
                     Text(prefix).font(EnergyTypography.Detail.unit).foregroundStyle(.secondary)
                 }
                 Text(reading.displayValueText ?? "—").font(EnergyTypography.Detail.heroMetric)
-                    .foregroundStyle(reading.hasLowCredits ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
+                    .foregroundStyle(reading.hasLowBalance ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                 if let suffix = reading.unitSuffix {

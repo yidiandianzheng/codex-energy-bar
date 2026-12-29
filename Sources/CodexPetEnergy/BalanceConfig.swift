@@ -113,9 +113,9 @@ struct BalanceConfig: Equatable {
             }
         }
         if config.antigravityClientSecret == nil {
-            config.antigravityClientSecret = ProcessInfo.processInfo.environment["ANTIGRAVITY_OAUTH_CLIENT_SECRET"]?
+            let secret = ProcessInfo.processInfo.environment["ANTIGRAVITY_OAUTH_CLIENT_SECRET"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-                .flatMap { $0.isEmpty ? nil : $0 }
+            config.antigravityClientSecret = secret.flatMap { $0.isEmpty ? nil : $0 }
         }
         if config.deepSeekAPIKey == nil {
             config.deepSeekAPIKey = discoverDeepSeekKey()

@@ -58,7 +58,7 @@ struct AccountOverviewPanel: View {
             }.frame(width: 94, alignment: .leading)
             VStack(alignment: .trailing, spacing: 5) {
                 Text(remaining(reading)).font(EnergyTypography.Detail.rowValue)
-                    .foregroundStyle(reading.hasLowCredits ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
+                    .foregroundStyle(reading.hasLowBalance ? EnergyVisualStyle.railLowBalanceAccent : Color.primary)
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 if let primary = reading.windows.first(where: \.isPrimary) ?? reading.windows.first {
                     Text(primary.shortTag).font(EnergyTypography.Detail.caption).foregroundStyle(.secondary)
